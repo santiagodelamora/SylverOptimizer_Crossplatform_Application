@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Security.Principal;
 using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 
 namespace SylverOptimizer.Services;
 
@@ -331,6 +332,132 @@ public sealed class OptimizerService
         }
     }
 
+    /// <summary>
+    /// Opciones de enumeración del escaneo y la limpieza: omiten junctions, symlinks y demás puntos
+    /// de reparación para no salir de la carpeta de caché. AttributesToSkip reemplaza el valor
+    /// predeterminado (Hidden | System), así que los temporales ocultos se siguen incluyendo.
+    /// </summary>
+    private static readonly EnumerationOptions SafeEnumeration = new()
+    {
+        AttributesToSkip = FileAttributes.ReparsePoint,
+        IgnoreInaccessible = true,
+        RecurseSubdirectories = false
+    };
+
+    private enum DeleteOutcome
+    {
+        /// <summary>La entrada quedó marcada para borrado.</summary>
+        Deleted,
+
+        /// <summary>En uso, de solo lectura, sin permisos o carpeta no vacía.</summary>
+        Failed,
+
+        /// <summary>Punto de reparación o ruta real fuera de la carpeta raíz: no se toca.</summary>
+        Ignored
+    }
+
+    private static string? GetFinalPath(SafeFileHandle handle)
+    {
+        var buffer = new char[512];
+        uint length = NativeMethods.GetFinalPathNameByHandleW(
+            handle, buffer, (uint)buffer.Length, NativeMethods.FILE_NAME_NORMALIZED_DOS);
+
+        if (length >= buffer.Length)
+        {
+            // El búfer no alcanzó: length trae el tamaño necesario
+            buffer = new char[length];
+            length = NativeMethods.GetFinalPathNameByHandleW(
+                handle, buffer, (uint)buffer.Length, NativeMethods.FILE_NAME_NORMALIZED_DOS);
+        }
+
+        return length == 0 || length >= buffer.Length ? null : new string(buffer, 0, (int)length);
+    }
+
+    /// <summary>
+    /// Devuelve la ruta real de una carpeta raíz de limpieza. La raíz sí se resuelve aunque sea un
+    /// enlace (por ejemplo, %TEMP% redirigido a otra unidad por el usuario).
+    /// </summary>
+    private static string? ResolveRootFinalPath(string rootPath)
+    {
+        using SafeFileHandle handle = NativeMethods.CreateFileW(
+            rootPath,
+            NativeMethods.FILE_READ_ATTRIBUTES,
+            NativeMethods.FILE_SHARE_READ | NativeMethods.FILE_SHARE_WRITE | NativeMethods.FILE_SHARE_DELETE,
+            IntPtr.Zero,
+            NativeMethods.OPEN_EXISTING,
+            NativeMethods.FILE_FLAG_BACKUP_SEMANTICS,
+            IntPtr.Zero);
+
+        if (handle.IsInvalid)
+        {
+            return null;
+        }
+
+        return GetFinalPath(handle)?.TrimEnd('\\');
+    }
+
+    /// <summary>
+    /// Borra un archivo o una carpeta vacía a través de su handle. La entrada se abre sin seguir
+    /// puntos de reparación, se comprueba que su ruta real siga dentro de la carpeta raíz y se marca
+    /// para borrado sobre ese mismo handle. Si alguien cambia una carpeta intermedia por una junction
+    /// entre la enumeración y el borrado, la ruta real queda fuera de la raíz y no se borra nada.
+    /// </summary>
+    private static DeleteOutcome TryDeleteWithinRoot(string path, string rootFinalPath, out long sizeBytes)
+    {
+        sizeBytes = 0;
+
+        using SafeFileHandle handle = NativeMethods.CreateFileW(
+            path,
+            NativeMethods.DELETE | NativeMethods.FILE_READ_ATTRIBUTES,
+            NativeMethods.FILE_SHARE_READ | NativeMethods.FILE_SHARE_WRITE | NativeMethods.FILE_SHARE_DELETE,
+            IntPtr.Zero,
+            NativeMethods.OPEN_EXISTING,
+            NativeMethods.FILE_FLAG_BACKUP_SEMANTICS | NativeMethods.FILE_FLAG_OPEN_REPARSE_POINT,
+            IntPtr.Zero);
+
+        if (handle.IsInvalid)
+        {
+            // En uso por un proceso que no comparte el borrado, o sin permisos
+            return DeleteOutcome.Failed;
+        }
+
+        if (!NativeMethods.GetFileInformationByHandle(handle, out var info))
+        {
+            return DeleteOutcome.Failed;
+        }
+
+        if ((info.FileAttributes & NativeMethods.FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        {
+            return DeleteOutcome.Ignored;
+        }
+
+        string? finalPath = GetFinalPath(handle);
+        if (finalPath == null ||
+            !finalPath.StartsWith(rootFinalPath + "\\", StringComparison.OrdinalIgnoreCase))
+        {
+            return DeleteOutcome.Ignored;
+        }
+
+        if ((info.FileAttributes & NativeMethods.FILE_ATTRIBUTE_READONLY) != 0)
+        {
+            // Un archivo de solo lectura se respeta en vez de quitarle el atributo
+            return DeleteOutcome.Failed;
+        }
+
+        var disposition = new NativeMethods.FILE_DISPOSITION_INFO { DeleteFile = 1 };
+        if (!NativeMethods.SetFileInformationByHandle(
+                handle,
+                NativeMethods.FileDispositionInfo,
+                ref disposition,
+                (uint)System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.FILE_DISPOSITION_INFO>()))
+        {
+            return DeleteOutcome.Failed;
+        }
+
+        sizeBytes = (long)(((ulong)info.FileSizeHigh << 32) | info.FileSizeLow);
+        return DeleteOutcome.Deleted;
+    }
+
     private static List<string> GetSystemCacheDirectories()
     {
         var dirs = new List<string>();
@@ -383,7 +510,7 @@ public sealed class OptimizerService
             {
                 try
                 {
-                    foreach (var file in Directory.EnumerateFiles(explorerCache, "thumbcache_*.db"))
+                    foreach (var file in Directory.EnumerateFiles(explorerCache, "thumbcache_*.db", SafeEnumeration))
                     {
                         try
                         {
@@ -413,7 +540,7 @@ public sealed class OptimizerService
     {
         try
         {
-            foreach (string file in Directory.EnumerateFiles(path))
+            foreach (string file in Directory.EnumerateFiles(path, "*", SafeEnumeration))
             {
                 try
                 {
@@ -426,7 +553,7 @@ public sealed class OptimizerService
                 }
             }
 
-            foreach (string subDir in Directory.EnumerateDirectories(path))
+            foreach (string subDir in Directory.EnumerateDirectories(path, "*", SafeEnumeration))
             {
                 ScanDirectorySafe(subDir, ref count, ref totalBytes);
             }
@@ -450,27 +577,34 @@ public sealed class OptimizerService
 
             foreach (string dir in GetSystemCacheDirectories())
             {
-                CleanDirectorySafe(dir, deleteRootDir: false, ref deleted, ref skipped, ref freedBytes);
+                string? rootFinalPath = ResolveRootFinalPath(dir);
+                if (rootFinalPath == null)
+                {
+                    continue;
+                }
+
+                CleanDirectorySafe(dir, rootFinalPath, deleteRootDir: false, ref deleted, ref skipped, ref freedBytes);
             }
 
             string explorerCache = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 @"Microsoft\Windows\Explorer");
-            if (Directory.Exists(explorerCache))
+            string? explorerFinalPath = Directory.Exists(explorerCache)
+                ? ResolveRootFinalPath(explorerCache)
+                : null;
+            if (explorerFinalPath != null)
             {
                 try
                 {
-                    foreach (var file in Directory.EnumerateFiles(explorerCache, "thumbcache_*.db"))
+                    foreach (var file in Directory.EnumerateFiles(explorerCache, "thumbcache_*.db", SafeEnumeration))
                     {
-                        try
+                        var outcome = TryDeleteWithinRoot(file, explorerFinalPath, out long len);
+                        if (outcome == DeleteOutcome.Deleted)
                         {
-                            var fi = new FileInfo(file);
-                            long len = fi.Length;
-                            File.Delete(file);
                             freedBytes += len;
                             deleted++;
                         }
-                        catch
+                        else if (outcome == DeleteOutcome.Failed)
                         {
                             skipped++;
                         }
@@ -498,6 +632,7 @@ public sealed class OptimizerService
 
     private static void CleanDirectorySafe(
         string path,
+        string rootFinalPath,
         bool deleteRootDir,
         ref int deleted,
         ref int skipped,
@@ -505,38 +640,30 @@ public sealed class OptimizerService
     {
         try
         {
-            foreach (string file in Directory.EnumerateFiles(path))
+            foreach (string file in Directory.EnumerateFiles(path, "*", SafeEnumeration))
             {
-                try
+                var outcome = TryDeleteWithinRoot(file, rootFinalPath, out long len);
+                if (outcome == DeleteOutcome.Deleted)
                 {
-                    var fi = new FileInfo(file);
-                    long len = fi.Length;
-                    fi.IsReadOnly = false;
-                    File.Delete(file);
                     freedBytes += len;
                     deleted++;
                 }
-                catch
+                else if (outcome == DeleteOutcome.Failed)
                 {
-                    // Archivo actualmente en uso por un proceso activo: se omite sin riesgo
+                    // Archivo en uso por un proceso activo, de solo lectura o sin permisos: se omite sin riesgo
                     skipped++;
                 }
             }
 
-            foreach (string subDir in Directory.EnumerateDirectories(path))
+            foreach (string subDir in Directory.EnumerateDirectories(path, "*", SafeEnumeration))
             {
-                CleanDirectorySafe(subDir, deleteRootDir: true, ref deleted, ref skipped, ref freedBytes);
+                CleanDirectorySafe(subDir, rootFinalPath, deleteRootDir: true, ref deleted, ref skipped, ref freedBytes);
             }
 
             if (deleteRootDir)
             {
-                try
-                {
-                    Directory.Delete(path, recursive: false);
-                }
-                catch
-                {
-                }
+                // Solo se borra si quedó vacía; si no, el borrado falla y se ignora
+                TryDeleteWithinRoot(path, rootFinalPath, out _);
             }
         }
         catch

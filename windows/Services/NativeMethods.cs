@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 namespace SylverOptimizer.Services;
 
@@ -184,4 +185,85 @@ internal static class NativeMethods
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool CloseHandle(IntPtr hObject);
+
+    // =========================================================================
+    // 6. BORRADO SEGURO DE ARCHIVOS POR HANDLE (kernel32.dll)
+    // =========================================================================
+
+    public const uint DELETE = 0x00010000;
+    public const uint FILE_READ_ATTRIBUTES = 0x00000080;
+
+    public const uint FILE_SHARE_READ = 0x00000001;
+    public const uint FILE_SHARE_WRITE = 0x00000002;
+    public const uint FILE_SHARE_DELETE = 0x00000004;
+
+    public const uint OPEN_EXISTING = 3;
+
+    /// <summary>Necesario para abrir carpetas con CreateFile.</summary>
+    public const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+
+    /// <summary>Abre el punto de reparación (junction o symlink) en sí, sin seguirlo hasta su destino.</summary>
+    public const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+
+    public const uint FILE_ATTRIBUTE_READONLY = 0x00000001;
+    public const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
+
+    /// <summary>FILE_NAME_NORMALIZED | VOLUME_NAME_DOS: ruta real con letra de unidad (\\?\C:\...).</summary>
+    public const uint FILE_NAME_NORMALIZED_DOS = 0x0;
+
+    /// <summary>Clase FileDispositionInfo de FILE_INFO_BY_HANDLE_CLASS.</summary>
+    public const int FileDispositionInfo = 4;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct BY_HANDLE_FILE_INFORMATION
+    {
+        public uint FileAttributes;
+        public FILETIME CreationTime;
+        public FILETIME LastAccessTime;
+        public FILETIME LastWriteTime;
+        public uint VolumeSerialNumber;
+        public uint FileSizeHigh;
+        public uint FileSizeLow;
+        public uint NumberOfLinks;
+        public uint FileIndexHigh;
+        public uint FileIndexLow;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct FILE_DISPOSITION_INFO
+    {
+        /// <summary>1 = borrar la entrada al cerrar el último handle.</summary>
+        public byte DeleteFile;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern SafeFileHandle CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern uint GetFinalPathNameByHandleW(
+        SafeFileHandle hFile,
+        [Out] char[] lpszFilePath,
+        uint cchFilePath,
+        uint dwFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetFileInformationByHandle(
+        SafeFileHandle hFile,
+        out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool SetFileInformationByHandle(
+        SafeFileHandle hFile,
+        int FileInformationClass,
+        ref FILE_DISPOSITION_INFO lpFileInformation,
+        uint dwBufferSize);
 }
