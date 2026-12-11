@@ -25,6 +25,7 @@ public sealed record DiskCacheScanResult(
 public sealed record DiskCacheCleanResult(
     int FilesDeleted,
     int FilesInUseSkipped,
+    int FilesRecentKept,
     double FreedDiskMb,
     bool DnsFlushed,
     string SummaryMessage);
@@ -344,6 +345,12 @@ public sealed class OptimizerService
         RecurseSubdirectories = false
     };
 
+    /// <summary>
+    /// Antigüedad mínima para limpiar un archivo. Un temporal reciente puede seguir haciendo falta
+    /// aunque esté cerrado (instaladores pendientes de reinicio, apps que lo vuelven a abrir).
+    /// </summary>
+    private static readonly TimeSpan MinCleanupAge = TimeSpan.FromDays(7);
+
     private enum DeleteOutcome
     {
         /// <summary>La entrada quedó marcada para borrado.</summary>
@@ -353,7 +360,62 @@ public sealed class OptimizerService
         Failed,
 
         /// <summary>Punto de reparación o ruta real fuera de la carpeta raíz: no se toca.</summary>
-        Ignored
+        Ignored,
+
+        /// <summary>Creada o modificada después del corte de antigüedad: se conserva.</summary>
+        TooRecent
+    }
+
+    /// <summary>Contadores de una pasada de limpieza.</summary>
+    private sealed class CleanupTally
+    {
+        public int Deleted;
+        public int InUseSkipped;
+        public int RecentKept;
+        public long FreedBytes;
+
+        public void Add(DeleteOutcome outcome, long sizeBytes)
+        {
+            switch (outcome)
+            {
+                case DeleteOutcome.Deleted:
+                    Deleted++;
+                    FreedBytes += sizeBytes;
+                    break;
+                case DeleteOutcome.Failed:
+                    // Archivo en uso por un proceso activo, de solo lectura o sin permisos: se omite sin riesgo
+                    InUseSkipped++;
+                    break;
+                case DeleteOutcome.TooRecent:
+                    RecentKept++;
+                    break;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Un archivo es candidato si no se creó ni se modificó después del corte. Se miran ambas fechas
+    /// porque al extraer un comprimido se conserva la fecha de modificación original, pero la de
+    /// creación es la de la extracción.
+    /// </summary>
+    private static bool IsFileOldEnough(DateTime creationUtc, DateTime lastWriteUtc, DateTime cutoffUtc)
+    {
+        return creationUtc < cutoffUtc && lastWriteUtc < cutoffUtc;
+    }
+
+    /// <summary>
+    /// Convierte un FILETIME a UTC. Una fecha inválida se trata como muy reciente para conservar el archivo.
+    /// </summary>
+    private static DateTime FileTimeToUtc(NativeMethods.FILETIME fileTime)
+    {
+        try
+        {
+            return DateTime.FromFileTimeUtc((long)fileTime.ToUInt64());
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return DateTime.MaxValue;
+        }
     }
 
     private static string? GetFinalPath(SafeFileHandle handle)
@@ -401,8 +463,13 @@ public sealed class OptimizerService
     /// puntos de reparación, se comprueba que su ruta real siga dentro de la carpeta raíz y se marca
     /// para borrado sobre ese mismo handle. Si alguien cambia una carpeta intermedia por una junction
     /// entre la enumeración y el borrado, la ruta real queda fuera de la raíz y no se borra nada.
+    /// Solo se borran entradas anteriores a <paramref name="cutoffUtc"/>.
     /// </summary>
-    private static DeleteOutcome TryDeleteWithinRoot(string path, string rootFinalPath, out long sizeBytes)
+    private static DeleteOutcome TryDeleteWithinRoot(
+        string path,
+        string rootFinalPath,
+        DateTime cutoffUtc,
+        out long sizeBytes)
     {
         sizeBytes = 0;
 
@@ -436,6 +503,18 @@ public sealed class OptimizerService
             !finalPath.StartsWith(rootFinalPath + "\\", StringComparison.OrdinalIgnoreCase))
         {
             return DeleteOutcome.Ignored;
+        }
+
+        DateTime creationUtc = FileTimeToUtc(info.CreationTime);
+        bool isDirectory = (info.FileAttributes & NativeMethods.FILE_ATTRIBUTE_DIRECTORY) != 0;
+
+        // En una carpeta la fecha de modificación cambia al borrar su contenido: solo cuenta la de creación
+        bool oldEnough = isDirectory
+            ? creationUtc < cutoffUtc
+            : IsFileOldEnough(creationUtc, FileTimeToUtc(info.LastWriteTime), cutoffUtc);
+        if (!oldEnough)
+        {
+            return DeleteOutcome.TooRecent;
         }
 
         if ((info.FileAttributes & NativeMethods.FILE_ATTRIBUTE_READONLY) != 0)
@@ -489,6 +568,7 @@ public sealed class OptimizerService
 
     /// <summary>
     /// Escanea archivos temporales y caché de sistema (%TEMP%, Windows\Temp, Prefetch, Thumbcache).
+    /// Solo cuenta lo que la limpieza borraría: archivos con más de <see cref="MinCleanupAge"/>.
     /// </summary>
     public Task<DiskCacheScanResult> ScanSystemCacheAsync()
     {
@@ -496,10 +576,11 @@ public sealed class OptimizerService
         {
             int count = 0;
             long totalBytes = 0;
+            DateTime cutoffUtc = DateTime.UtcNow - MinCleanupAge;
 
             foreach (string dir in GetSystemCacheDirectories())
             {
-                ScanDirectorySafe(dir, ref count, ref totalBytes);
+                ScanDirectorySafe(dir, cutoffUtc, ref count, ref totalBytes);
             }
 
             // Caché de miniaturas de Windows Explorer
@@ -512,15 +593,7 @@ public sealed class OptimizerService
                 {
                     foreach (var file in Directory.EnumerateFiles(explorerCache, "thumbcache_*.db", SafeEnumeration))
                     {
-                        try
-                        {
-                            var fi = new FileInfo(file);
-                            totalBytes += fi.Length;
-                            count++;
-                        }
-                        catch
-                        {
-                        }
+                        CountIfOldEnough(file, cutoffUtc, ref count, ref totalBytes);
                     }
                 }
                 catch
@@ -532,30 +605,38 @@ public sealed class OptimizerService
             return new DiskCacheScanResult(
                 FileCount: count,
                 TotalSizeMb: mb,
-                DetailsMessage: $"Caché detectada: {mb:N1} MB en {count:N0} archivos temporales/prefetch.");
+                DetailsMessage: $"Caché detectada: {mb:N1} MB en {count:N0} archivos temporales/prefetch con más de {MinCleanupAge.TotalDays:N0} días.");
         });
     }
 
-    private static void ScanDirectorySafe(string path, ref int count, ref long totalBytes)
+    private static void CountIfOldEnough(string file, DateTime cutoffUtc, ref int count, ref long totalBytes)
+    {
+        try
+        {
+            var fi = new FileInfo(file);
+            if (IsFileOldEnough(fi.CreationTimeUtc, fi.LastWriteTimeUtc, cutoffUtc))
+            {
+                totalBytes += fi.Length;
+                count++;
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static void ScanDirectorySafe(string path, DateTime cutoffUtc, ref int count, ref long totalBytes)
     {
         try
         {
             foreach (string file in Directory.EnumerateFiles(path, "*", SafeEnumeration))
             {
-                try
-                {
-                    var fi = new FileInfo(file);
-                    totalBytes += fi.Length;
-                    count++;
-                }
-                catch
-                {
-                }
+                CountIfOldEnough(file, cutoffUtc, ref count, ref totalBytes);
             }
 
             foreach (string subDir in Directory.EnumerateDirectories(path, "*", SafeEnumeration))
             {
-                ScanDirectorySafe(subDir, ref count, ref totalBytes);
+                ScanDirectorySafe(subDir, cutoffUtc, ref count, ref totalBytes);
             }
         }
         catch
@@ -566,14 +647,14 @@ public sealed class OptimizerService
     /// <summary>
     /// Limpia archivos temporales huérfanos (%TEMP%, Windows\Temp, Prefetch), caché de miniaturas inactivas y vacía la caché DNS.
     /// Los archivos en uso por Windows o aplicaciones abiertas son bloqueados por NTFS y se omiten de forma segura.
+    /// Los archivos con menos de <see cref="MinCleanupAge"/> se conservan.
     /// </summary>
     public Task<DiskCacheCleanResult> CleanSystemCacheAsync(bool flushDns = true)
     {
         return Task.Run(() =>
         {
-            int deleted = 0;
-            int skipped = 0;
-            long freedBytes = 0;
+            var tally = new CleanupTally();
+            DateTime cutoffUtc = DateTime.UtcNow - MinCleanupAge;
 
             foreach (string dir in GetSystemCacheDirectories())
             {
@@ -583,7 +664,7 @@ public sealed class OptimizerService
                     continue;
                 }
 
-                CleanDirectorySafe(dir, rootFinalPath, deleteRootDir: false, ref deleted, ref skipped, ref freedBytes);
+                CleanDirectorySafe(dir, rootFinalPath, cutoffUtc, deleteRootDir: false, tally);
             }
 
             string explorerCache = Path.Combine(
@@ -598,16 +679,8 @@ public sealed class OptimizerService
                 {
                     foreach (var file in Directory.EnumerateFiles(explorerCache, "thumbcache_*.db", SafeEnumeration))
                     {
-                        var outcome = TryDeleteWithinRoot(file, explorerFinalPath, out long len);
-                        if (outcome == DeleteOutcome.Deleted)
-                        {
-                            freedBytes += len;
-                            deleted++;
-                        }
-                        else if (outcome == DeleteOutcome.Failed)
-                        {
-                            skipped++;
-                        }
+                        var outcome = TryDeleteWithinRoot(file, explorerFinalPath, cutoffUtc, out long len);
+                        tally.Add(outcome, len);
                     }
                 }
                 catch
@@ -616,14 +689,16 @@ public sealed class OptimizerService
             }
 
             bool dnsFlushed = flushDns && FlushDnsCache();
-            double freedMb = freedBytes / (1024.0 * 1024.0);
+            double freedMb = tally.FreedBytes / (1024.0 * 1024.0);
 
             string dnsText = dnsFlushed ? " + Caché DNS vaciada" : "";
-            string msg = $"Caché del sistema limpiada: {freedMb:N1} MB eliminados ({deleted:N0} archivos borrados, {skipped:N0} en uso omitidos{dnsText}).";
+            string msg = $"Caché del sistema limpiada: {freedMb:N1} MB eliminados ({tally.Deleted:N0} archivos borrados, " +
+                $"{tally.InUseSkipped:N0} en uso omitidos, {tally.RecentKept:N0} de menos de {MinCleanupAge.TotalDays:N0} días conservados{dnsText}).";
 
             return new DiskCacheCleanResult(
-                FilesDeleted: deleted,
-                FilesInUseSkipped: skipped,
+                FilesDeleted: tally.Deleted,
+                FilesInUseSkipped: tally.InUseSkipped,
+                FilesRecentKept: tally.RecentKept,
                 FreedDiskMb: freedMb,
                 DnsFlushed: dnsFlushed,
                 SummaryMessage: msg);
@@ -633,37 +708,27 @@ public sealed class OptimizerService
     private static void CleanDirectorySafe(
         string path,
         string rootFinalPath,
+        DateTime cutoffUtc,
         bool deleteRootDir,
-        ref int deleted,
-        ref int skipped,
-        ref long freedBytes)
+        CleanupTally tally)
     {
         try
         {
             foreach (string file in Directory.EnumerateFiles(path, "*", SafeEnumeration))
             {
-                var outcome = TryDeleteWithinRoot(file, rootFinalPath, out long len);
-                if (outcome == DeleteOutcome.Deleted)
-                {
-                    freedBytes += len;
-                    deleted++;
-                }
-                else if (outcome == DeleteOutcome.Failed)
-                {
-                    // Archivo en uso por un proceso activo, de solo lectura o sin permisos: se omite sin riesgo
-                    skipped++;
-                }
+                var outcome = TryDeleteWithinRoot(file, rootFinalPath, cutoffUtc, out long len);
+                tally.Add(outcome, len);
             }
 
             foreach (string subDir in Directory.EnumerateDirectories(path, "*", SafeEnumeration))
             {
-                CleanDirectorySafe(subDir, rootFinalPath, deleteRootDir: true, ref deleted, ref skipped, ref freedBytes);
+                CleanDirectorySafe(subDir, rootFinalPath, cutoffUtc, deleteRootDir: true, tally);
             }
 
             if (deleteRootDir)
             {
-                // Solo se borra si quedó vacía; si no, el borrado falla y se ignora
-                TryDeleteWithinRoot(path, rootFinalPath, out _);
+                // Solo se borra si quedó vacía y es anterior al corte; si no, el borrado falla y se ignora
+                TryDeleteWithinRoot(path, rootFinalPath, cutoffUtc, out _);
             }
         }
         catch

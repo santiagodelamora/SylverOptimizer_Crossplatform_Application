@@ -206,6 +206,7 @@ internal static class NativeMethods
     public const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
 
     public const uint FILE_ATTRIBUTE_READONLY = 0x00000001;
+    public const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010;
     public const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
 
     /// <summary>FILE_NAME_NORMALIZED | VOLUME_NAME_DOS: ruta real con letra de unidad (\\?\C:\...).</summary>
