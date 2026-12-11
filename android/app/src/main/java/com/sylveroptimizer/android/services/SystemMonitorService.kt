@@ -17,8 +17,15 @@ import java.io.File
 import java.util.Locale
 import kotlin.math.max
 
+/**
+ * Lectura de telemetría del sistema.
+ *
+ * [cpuFrequencyPercent] es la frecuencia actual media de los núcleos activos como porcentaje de su
+ * frecuencia máxima. No es el uso de CPU: desde Android 8 las apps no pueden leer /proc/stat. Vale
+ * null si no hay lectura (antes de la primera o si el dispositivo bloquea cpufreq en sysfs).
+ */
 data class SystemMetricsSnapshot(
-    val cpuUsagePercent: Double,
+    val cpuFrequencyPercent: Double?,
     val ramUsagePercent: Double,
     val totalRamGb: Double,
     val usedRamGb: Double,
@@ -50,7 +57,9 @@ class SystemMonitorService(private val context: Context) {
     val cpuModelName: String = readCpuModelName()
     val deviceArchitecture: String = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"
 
-    private var lastCpuPercent: Double = 18.0
+    /** false si el dispositivo no deja leer las frecuencias de CPU en sysfs (la métrica se muestra N/D). */
+    val cpuFrequencyReadable: Boolean = readCpuFrequencyPercent() != null
+
     @Volatile
     private var cachedActivePackageCount: Int = 24
     @Volatile
@@ -71,7 +80,7 @@ class SystemMonitorService(private val context: Context) {
         val bytesPerGb = 1024.0 * 1024.0 * 1024.0
 
         return SystemMetricsSnapshot(
-            cpuUsagePercent = lastCpuPercent,
+            cpuFrequencyPercent = null,
             ramUsagePercent = ramPercent,
             totalRamGb = totalBytes / bytesPerGb,
             usedRamGb = usedBytes / bytesPerGb,
@@ -128,7 +137,7 @@ class SystemMonitorService(private val context: Context) {
         val swapTotalBytes = procMem.swapTotalBytes
         val swapUsedBytes = (procMem.swapTotalBytes - procMem.swapFreeBytes).coerceAtLeast(0L)
 
-        val cpuPercent = readCpuUsagePercent()
+        val cpuFrequencyPercent = readCpuFrequencyPercent()
         val batteryTemp = readBatteryTemperatureCelsius()
         val threads = readActiveThreadCount()
         val activeApps = countActiveBackgroundPackages()
@@ -136,7 +145,7 @@ class SystemMonitorService(private val context: Context) {
         val bytesPerGb = 1024.0 * 1024.0 * 1024.0
 
         return SystemMetricsSnapshot(
-            cpuUsagePercent = cpuPercent.coerceIn(0.0, 100.0),
+            cpuFrequencyPercent = cpuFrequencyPercent,
             ramUsagePercent = ramPercent,
             totalRamGb = totalBytes / bytesPerGb,
             usedRamGb = usedBytes / bytesPerGb,
@@ -153,52 +162,33 @@ class SystemMonitorService(private val context: Context) {
     }
 
     /**
-     * Calcula la carga de CPU leyendo las frecuencias actuales y máximas de cada núcleo
-     * en /sys/devices/system/cpu/cpuX/cpufreq/, compatible con Android 8 a Android 15 sin Root.
+     * Frecuencia actual media de los núcleos activos como porcentaje de su frecuencia máxima,
+     * leída de /sys/devices/system/cpu/cpuX/cpufreq/ sin root. No es el uso de CPU. Los núcleos
+     * apagados o ilegibles se omiten; devuelve null si no se pudo leer ninguno.
      */
-    private fun readCpuUsagePercent(): Double {
-        try {
-            var activeRatioSum = 0.0
-            var readableCores = 0
+    private fun readCpuFrequencyPercent(): Double? {
+        var ratioSum = 0.0
+        var readableCores = 0
 
-            for (core in 0 until logicalCores) {
+        for (core in 0 until logicalCores) {
+            try {
                 val curFile = File("/sys/devices/system/cpu/cpu$core/cpufreq/scaling_cur_freq")
                 val maxFile = File("/sys/devices/system/cpu/cpu$core/cpufreq/cpuinfo_max_freq")
-                val minFile = File("/sys/devices/system/cpu/cpu$core/cpufreq/cpuinfo_min_freq")
-
-                if (curFile.canRead() && maxFile.canRead()) {
-                    val curFreq = curFile.readText().trim().toLongOrNull() ?: continue
-                    val maxFreq = maxFile.readText().trim().toLongOrNull() ?: continue
-                    val minFreq = if (minFile.canRead()) {
-                        minFile.readText().trim().toLongOrNull() ?: 0L
-                    } else {
-                        0L
-                    }
-
-                    if (maxFreq > 0L) {
-                        val span = (maxFreq - minFreq).coerceAtLeast(1L)
-                        val normalized = ((curFreq - minFreq).coerceAtLeast(0L).toDouble() / span.toDouble())
-                            .coerceIn(0.05, 1.0)
-                        activeRatioSum += normalized
-                        readableCores++
-                    }
+                if (!curFile.canRead() || !maxFile.canRead()) {
+                    continue
                 }
-            }
 
-            if (readableCores > 0) {
-                val measured = (activeRatioSum / readableCores.toDouble()) * 100.0
-                lastCpuPercent = (lastCpuPercent * 0.35 + measured * 0.65).coerceIn(2.0, 100.0)
-                return lastCpuPercent
+                val curFreq = curFile.readText().trim().toLongOrNull() ?: continue
+                val maxFreq = maxFile.readText().trim().toLongOrNull() ?: continue
+                if (maxFreq > 0L) {
+                    ratioSum += (curFreq.toDouble() / maxFreq.toDouble()).coerceIn(0.0, 1.0)
+                    readableCores++
+                }
+            } catch (_: Exception) {
             }
-        } catch (_: Exception) {
         }
 
-        // Fallback basado en memoria de proceso y carga del runtime si el dispositivo restringe sysfs
-        val rt = Runtime.getRuntime()
-        val heapRatio = (rt.totalMemory() - rt.freeMemory()).toDouble() / rt.maxMemory().coerceAtLeast(1L)
-        val estimated = (12.0 + heapRatio * 45.0).coerceIn(4.0, 95.0)
-        lastCpuPercent = (lastCpuPercent * 0.5 + estimated * 0.5)
-        return lastCpuPercent
+        return if (readableCores > 0) ratioSum / readableCores * 100.0 else null
     }
 
     private fun readBatteryTemperatureCelsius(): Double {

@@ -43,13 +43,11 @@ val ColorCriticalRed = Color(0xFFFF5252)
 
 fun resolveLoadColor(
     percent: Double,
-    isCpu: Boolean,
     theme: ColorThemeDefinition
 ): Color {
     return when {
         percent >= 85.0 -> ColorCriticalRed
         percent >= 68.0 -> ColorWarningAmber
-        isCpu -> theme.accentSecondary
         else -> theme.accentPrimary
     }
 }
@@ -131,7 +129,8 @@ fun RealTimeAreaChart(
     subCardBg: Color,
     subCardBorder: Color,
     textMuted: Color,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    unavailableText: String? = null
 ) {
     Column(
         modifier = modifier
@@ -147,44 +146,61 @@ fun RealTimeAreaChart(
             fontSize = 10.5.sp
         )
         Spacer(modifier = Modifier.height(4.dp))
-        Canvas(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-        ) {
-            val w = size.width
-            val h = size.height
-            if (w <= 8f || h <= 8f || values.size < 2) return@Canvas
 
-            val maxPoints = values.size.coerceAtLeast(2)
-            val stepX = w / (maxPoints - 1).toFloat()
-
-            val linePath = Path()
-            val areaPath = Path()
-            areaPath.moveTo(0f, h)
-
-            values.forEachIndexed { index, rawVal ->
-                val x = index * stepX
-                val normalized = (rawVal / 100.0).coerceIn(0.0, 1.0).toFloat()
-                val y = h - (normalized * (h - 6.dp.toPx())) - 3.dp.toPx()
-
-                if (index == 0) {
-                    linePath.moveTo(x, y)
-                } else {
-                    linePath.lineTo(x, y)
-                }
-                areaPath.lineTo(x, y)
+        // Sin datos: se explica en vez de dibujar una línea plana que parezca una lectura
+        if (unavailableText != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = unavailableText,
+                    color = textMuted,
+                    fontSize = 11.sp
+                )
             }
+        } else {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            ) {
+                val w = size.width
+                val h = size.height
+                if (w <= 8f || h <= 8f || values.size < 2) return@Canvas
 
-            areaPath.lineTo(w, h)
-            areaPath.close()
+                val maxPoints = values.size.coerceAtLeast(2)
+                val stepX = w / (maxPoints - 1).toFloat()
 
-            drawPath(path = areaPath, color = areaColor)
-            drawPath(
-                path = linePath,
-                color = lineColor,
-                style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
-            )
+                val linePath = Path()
+                val areaPath = Path()
+                areaPath.moveTo(0f, h)
+
+                values.forEachIndexed { index, rawVal ->
+                    val x = index * stepX
+                    val normalized = (rawVal / 100.0).coerceIn(0.0, 1.0).toFloat()
+                    val y = h - (normalized * (h - 6.dp.toPx())) - 3.dp.toPx()
+
+                    if (index == 0) {
+                        linePath.moveTo(x, y)
+                    } else {
+                        linePath.lineTo(x, y)
+                    }
+                    areaPath.lineTo(x, y)
+                }
+
+                areaPath.lineTo(w, h)
+                areaPath.close()
+
+                drawPath(path = areaPath, color = areaColor)
+                drawPath(
+                    path = linePath,
+                    color = lineColor,
+                    style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
+                )
+            }
         }
     }
 }

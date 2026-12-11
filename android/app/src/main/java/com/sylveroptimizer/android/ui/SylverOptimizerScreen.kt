@@ -196,6 +196,9 @@ fun SylverOptimizerScreen(
         if (!canCloseOtherApps) {
             addLog("Android 14 o superior: liberar RAM de otras apps no está disponible; el sistema administra los procesos en 2º plano.")
         }
+        if (!monitorService.cpuFrequencyReadable) {
+            addLog("Este dispositivo no permite leer la frecuencia de la CPU (cpufreq en sysfs): se muestra N/D.")
+        }
         refreshProcessesList()
         val initialScan = optimizerService.scanSystemCacheAsync()
         diskCacheSizeText = String.format(Locale.US, "%.2f MB", initialScan.totalSizeMb)
@@ -211,8 +214,10 @@ fun SylverOptimizerScreen(
                 if (ramHistory.size >= HISTORY_MAX_POINTS) ramHistory.removeAt(0)
                 ramHistory.add(snap.ramUsagePercent)
 
-                if (cpuHistory.size >= HISTORY_MAX_POINTS) cpuHistory.removeAt(0)
-                cpuHistory.add(snap.cpuUsagePercent)
+                snap.cpuFrequencyPercent?.let { frequency ->
+                    if (cpuHistory.size >= HISTORY_MAX_POINTS) cpuHistory.removeAt(0)
+                    cpuHistory.add(frequency)
+                }
 
                 tickCount++
                 if (tickCount % 4 == 0 && !isBusyOptimizing) {
@@ -450,7 +455,7 @@ fun SylverOptimizerScreen(
                 deepCleanResiduals = currentSettings.deepCleanResiduals,
                 isBusyOptimizing = isBusyOptimizing,
                 canCloseOtherApps = canCloseOtherApps,
-                logicalCores = monitorService.logicalCores,
+                cpuFrequencyReadable = monitorService.cpuFrequencyReadable,
                 theme = activeTheme,
                 bannerGradient = bannerGradient,
                 onShowCpuInfo = { showCpuInfoDialog = true },
@@ -698,7 +703,7 @@ private fun DashboardContent(
     deepCleanResiduals: Boolean,
     isBusyOptimizing: Boolean,
     canCloseOtherApps: Boolean,
-    logicalCores: Int,
+    cpuFrequencyReadable: Boolean,
     theme: ColorThemeDefinition,
     bannerGradient: Brush,
     onShowCpuInfo: () -> Unit,
@@ -714,27 +719,32 @@ private fun DashboardContent(
 ) {
     val scrollState = rememberScrollState()
 
+    // "—" antes de la primera lectura; "N/D" si el dispositivo no deja leer cpufreq
+    val cpuFrequencyText = snapshot.cpuFrequencyPercent?.let { String.format(Locale.US, "%.0f%%", it) }
+        ?: if (cpuFrequencyReadable) "—" else "N/D"
+
+    // El estado se basa solo en la RAM: una frecuencia alta no equivale a carga alta
     val (healthDotColor, healthTitle) = when {
-        snapshot.ramUsagePercent >= 85.0 || snapshot.cpuUsagePercent >= 90.0 ->
+        snapshot.ramUsagePercent >= 85.0 ->
             ColorCriticalRed to String.format(
                 Locale.US,
-                "Estado del Sistema: Carga Elevada (RAM %.0f%% • CPU %.0f%%)",
+                "Estado del Sistema: Carga Elevada (RAM %.0f%% • Frec. CPU %s)",
                 snapshot.ramUsagePercent,
-                snapshot.cpuUsagePercent
+                cpuFrequencyText
             )
-        snapshot.ramUsagePercent >= 68.0 || snapshot.cpuUsagePercent >= 70.0 ->
+        snapshot.ramUsagePercent >= 68.0 ->
             ColorWarningAmber to String.format(
                 Locale.US,
-                "Estado del Sistema: Carga Moderada (RAM %.0f%% • CPU %.0f%%)",
+                "Estado del Sistema: Carga Moderada (RAM %.0f%% • Frec. CPU %s)",
                 snapshot.ramUsagePercent,
-                snapshot.cpuUsagePercent
+                cpuFrequencyText
             )
         else ->
             theme.accentPrimary to String.format(
                 Locale.US,
-                "Estado del Sistema: Rendimiento Óptimo (RAM %.0f%% • CPU %.0f%%)",
+                "Estado del Sistema: Rendimiento Óptimo (RAM %.0f%% • Frec. CPU %s)",
                 snapshot.ramUsagePercent,
-                snapshot.cpuUsagePercent
+                cpuFrequencyText
             )
     }
 
@@ -900,7 +910,7 @@ private fun DashboardContent(
                         snapshot.usedRamGb,
                         snapshot.totalRamGb
                     ),
-                    arcColor = resolveLoadColor(snapshot.ramUsagePercent, isCpu = false, theme = theme),
+                    arcColor = resolveLoadColor(snapshot.ramUsagePercent, theme = theme),
                     trackColor = theme.subCardBorder,
                     textPrimary = theme.textPrimary,
                     textSecondary = theme.textSecondary
@@ -1075,11 +1085,12 @@ private fun DashboardContent(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                // Frecuencia media respecto a la máxima, no uso de CPU: sin umbrales de alerta
                 CircularMetricGauge(
-                    percent = snapshot.cpuUsagePercent,
-                    primaryText = String.format(Locale.US, "%.0f%%", snapshot.cpuUsagePercent),
-                    secondaryText = "$logicalCores Núcleos",
-                    arcColor = resolveLoadColor(snapshot.cpuUsagePercent, isCpu = true, theme = theme),
+                    percent = snapshot.cpuFrequencyPercent ?: 0.0,
+                    primaryText = cpuFrequencyText,
+                    secondaryText = "de frec. máx.",
+                    arcColor = theme.accentSecondary,
                     trackColor = theme.subCardBorder,
                     textPrimary = theme.textPrimary,
                     textSecondary = theme.textSecondary
@@ -1088,14 +1099,15 @@ private fun DashboardContent(
                 Spacer(modifier = Modifier.width(12.dp))
 
                 RealTimeAreaChart(
-                    title = "Historial CPU (60s)",
+                    title = "Frecuencia media CPU (60s)",
                     values = cpuHistory,
                     lineColor = theme.accentSecondary,
                     areaColor = theme.accentSecondary.copy(alpha = 0.18f),
                     subCardBg = theme.subCardBg,
                     subCardBorder = theme.subCardBorder,
                     textMuted = theme.textMuted,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f),
+                    unavailableText = if (cpuFrequencyReadable) null else "No disponible en este dispositivo"
                 )
             }
 
