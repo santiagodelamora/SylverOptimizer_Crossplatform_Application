@@ -454,7 +454,7 @@ fun SylverOptimizerScreen(
                             if (currentSettings.purgeCachedAppsOnOneClick) {
                                 val standbyRes = optimizerService.purgeRamStandbyCacheAsync()
                                 monitorService.markPackagesOptimized(standbyRes.optimizedPackages)
-                                standbyMb = standbyRes.cachePurgedMb
+                                standbyMb = standbyRes.freedRamMb
                                 sessionFreedRamMb += standbyRes.freedRamMb
                                 addLog(standbyRes.summaryMessage)
                             }
@@ -473,7 +473,7 @@ fun SylverOptimizerScreen(
                             val totalRamGain = ramRes.freedRamMb + standbyMb
                             lastActionBannerText = String.format(
                                 Locale.US,
-                                "✅ Optimización completada: %.1f MB de RAM optimizados y %.2f MB de caché eliminados.",
+                                "✅ Optimización completada: memoria disponible +%.1f MB y %.2f MB de caché eliminados.",
                                 totalRamGain,
                                 diskRes.freedDiskMb
                             )
@@ -493,7 +493,7 @@ fun SylverOptimizerScreen(
                         try {
                             val res = optimizerService.purgeRamStandbyCacheAsync()
                             monitorService.markPackagesOptimized(res.optimizedPackages)
-                            sessionFreedRamMb += res.cachePurgedMb
+                            sessionFreedRamMb += res.freedRamMb
                             lastActionBannerText = "✅ ${res.summaryMessage}"
                             addLog(res.summaryMessage)
                             snapshot = monitorService.getMetricsSnapshotAsync()
@@ -537,9 +537,7 @@ fun SylverOptimizerScreen(
                 },
                 onTrimSingleProcess = { item ->
                     scope.launch {
-                        val (ok, freedMb, msg) = withContext(Dispatchers.IO) {
-                            optimizerService.trimSingleProcess(item.packageName, item.appName, item.estimatedMb)
-                        }
+                        val (ok, freedMb, msg) = optimizerService.trimSingleProcess(item.packageName, item.appName)
                         if (ok) {
                             monitorService.markPackageOptimized(item.packageName)
                             topProcesses.removeAll { it.packageName == item.packageName }

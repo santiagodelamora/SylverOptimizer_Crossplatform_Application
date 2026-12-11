@@ -6,17 +6,21 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Environment
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
-import kotlin.math.max
 
+/**
+ * Resultado de una solicitud de liberación de RAM.
+ *
+ * killBackgroundProcesses() no informa qué procesos cerró: [closeRequestsSent] cuenta solicitudes
+ * enviadas, no apps detenidas, y [freedRamMb] es el aumento medido de memoria disponible (0 si no subió).
+ */
 data class RamOptimizationResult(
     val success: Boolean,
-    val processesTrimmed: Int,
-    val processesSkipped: Int,
+    val closeRequestsSent: Int,
     val freedRamMb: Double,
-    val cachePurgedMb: Double,
     val summaryMessage: String,
     val optimizedPackages: List<String> = emptyList()
 )
@@ -47,14 +51,35 @@ class OptimizerService(private val context: Context) {
     }
 
     /**
-     * Libera memoria RAM deteniendo procesos en segundo plano y servicios en caché
-     * mediante ActivityManager.killBackgroundProcesses().
+     * Espera a que el sistema termine de cerrar procesos y devuelve cuánto subió la memoria
+     * disponible desde [availBeforeBytes]. killBackgroundProcesses() actúa de forma asíncrona y no
+     * informa qué cerró; la medición incluye cualquier otro cambio del sistema en ese intervalo.
+     */
+    private suspend fun measureAvailableGainMb(availBeforeBytes: Long): Double {
+        delay(MEMORY_SETTLE_DELAY_MS)
+        val availAfter = getAvailableMemoryBytes()
+        return if (availAfter > availBeforeBytes) {
+            (availAfter - availBeforeBytes).toDouble() / BYTES_PER_MB
+        } else {
+            0.0
+        }
+    }
+
+    private fun describeCloseRequest(prefix: String, gainMb: Double): String {
+        return if (gainMb >= MIN_REPORTED_GAIN_MB) {
+            String.format(Locale.US, "%s Memoria disponible: +%.1f MB.", prefix, gainMb)
+        } else {
+            "$prefix Android no liberó memoria medible."
+        }
+    }
+
+    /**
+     * Pide a Android que cierre los procesos en segundo plano de las apps no detenidas mediante
+     * ActivityManager.killBackgroundProcesses() y mide cuánto subió la memoria disponible.
      */
     suspend fun releaseRamWorkingSetsAsync(): RamOptimizationResult = withContext(Dispatchers.IO) {
         val availBefore = getAvailableMemoryBytes()
-        var trimmedCount = 0
-        var skippedCount = 0
-        val trimmedPackages = mutableListOf<String>()
+        val requestedPackages = mutableListOf<String>()
         val ownPackage = context.packageName
 
         try {
@@ -62,70 +87,48 @@ class OptimizerService(private val context: Context) {
             val installed = pm.getInstalledApplications(0)
 
             for (app in installed) {
-                if (app.packageName == ownPackage) {
-                    skippedCount++
-                    continue
-                }
-
                 val isStopped = (app.flags and ApplicationInfo.FLAG_STOPPED) != 0
                 val isPersistent = (app.flags and ApplicationInfo.FLAG_PERSISTENT) != 0
 
-                if (isPersistent) {
-                    skippedCount++
+                if (app.packageName == ownPackage || isPersistent || isStopped) {
                     continue
                 }
 
-                if (!isStopped) {
-                    try {
-                        activityManager.killBackgroundProcesses(app.packageName)
-                        trimmedCount++
-                        trimmedPackages.add(app.packageName)
-                    } catch (_: Exception) {
-                        skippedCount++
-                    }
+                try {
+                    activityManager.killBackgroundProcesses(app.packageName)
+                    requestedPackages.add(app.packageName)
+                } catch (_: Exception) {
                 }
             }
         } catch (_: Exception) {
         }
 
-        Runtime.getRuntime().gc()
-        System.runFinalization()
-
-        val availAfter = getAvailableMemoryBytes()
-        val netFreedMb = if (availAfter > availBefore) {
-            (availAfter - availBefore).toDouble() / (1024.0 * 1024.0)
-        } else {
-            0.0
-        }
-        val estimatedTrimMb = (trimmedCount.coerceAtMost(45) * 4.2)
-        val effectiveFreedMb = max(netFreedMb, estimatedTrimMb)
-
-        val summary = String.format(
-            Locale.US,
-            "RAM liberada: %.1f MB (%d apps en 2º plano optimizadas, %d procesos del sistema omitidos).",
-            effectiveFreedMb,
-            trimmedCount,
-            skippedCount
+        val gainMb = measureAvailableGainMb(availBefore)
+        val summary = describeCloseRequest(
+            String.format(
+                Locale.US,
+                "Solicitud de cierre enviada a %d apps en 2º plano.",
+                requestedPackages.size
+            ),
+            gainMb
         )
 
         RamOptimizationResult(
             success = true,
-            processesTrimmed = trimmedCount,
-            processesSkipped = skippedCount,
-            freedRamMb = effectiveFreedMb,
-            cachePurgedMb = 0.0,
+            closeRequestsSent = requestedPackages.size,
+            freedRamMb = gainMb,
             summaryMessage = summary,
-            optimizedPackages = trimmedPackages
+            optimizedPackages = requestedPackages
         )
     }
 
     /**
-     * Purga procesos en espera (Cached Background Apps) y recolecta memoria inactiva del runtime.
+     * Pide a Android que cierre los procesos en caché de las apps de usuario no detenidas y mide
+     * cuánto subió la memoria disponible.
      */
     suspend fun purgeRamStandbyCacheAsync(): RamOptimizationResult = withContext(Dispatchers.IO) {
         val availBefore = getAvailableMemoryBytes()
-        var purgedPackages = 0
-        val purgedList = mutableListOf<String>()
+        val requestedPackages = mutableListOf<String>()
         val ownPackage = context.packageName
 
         try {
@@ -138,8 +141,7 @@ class OptimizerService(private val context: Context) {
                 ) {
                     try {
                         activityManager.killBackgroundProcesses(app.packageName)
-                        purgedPackages++
-                        purgedList.add(app.packageName)
+                        requestedPackages.add(app.packageName)
                     } catch (_: Exception) {
                     }
                 }
@@ -147,66 +149,46 @@ class OptimizerService(private val context: Context) {
         } catch (_: Exception) {
         }
 
-        Runtime.getRuntime().gc()
-
-        val availAfter = getAvailableMemoryBytes()
-        val deltaMb = if (availAfter > availBefore) {
-            (availAfter - availBefore).toDouble() / (1024.0 * 1024.0)
-        } else {
-            0.0
-        }
-        val reportedMb = max(deltaMb, purgedPackages.coerceAtMost(25) * 2.5)
-
-        val msg = if (reportedMb > 1.0) {
+        val gainMb = measureAvailableGainMb(availBefore)
+        val msg = describeCloseRequest(
             String.format(
                 Locale.US,
-                "Caché de RAM en espera purgada: %.1f MB recuperados (%d apps en caché vaciadas).",
-                reportedMb,
-                purgedPackages
-            )
-        } else {
-            "Caché de procesos en espera purgada correctamente (la memoria ya estaba optimizada)."
-        }
+                "Solicitud de cierre enviada a %d apps de usuario en caché.",
+                requestedPackages.size
+            ),
+            gainMb
+        )
 
         RamOptimizationResult(
             success = true,
-            processesTrimmed = purgedPackages,
-            processesSkipped = 0,
-            freedRamMb = deltaMb,
-            cachePurgedMb = reportedMb,
+            closeRequestsSent = requestedPackages.size,
+            freedRamMb = gainMb,
             summaryMessage = msg,
-            optimizedPackages = purgedList
+            optimizedPackages = requestedPackages
         )
     }
 
     /**
-     * Libera los procesos en segundo plano de una aplicación individual.
+     * Pide a Android que cierre los procesos en segundo plano de una app y mide cuánto subió la
+     * memoria disponible. Devuelve false solo si la solicitud no se pudo enviar.
      */
-    fun trimSingleProcess(
+    suspend fun trimSingleProcess(
         packageName: String,
-        appName: String,
-        estimatedMb: Double
-    ): Triple<Boolean, Double, String> {
-        return try {
-            val before = getAvailableMemoryBytes()
+        appName: String
+    ): Triple<Boolean, Double, String> = withContext(Dispatchers.IO) {
+        val before = getAvailableMemoryBytes()
+        try {
             activityManager.killBackgroundProcesses(packageName)
-            val after = getAvailableMemoryBytes()
-            val measuredMb = if (after > before) {
-                (after - before).toDouble() / (1024.0 * 1024.0)
-            } else {
-                0.0
-            }
-            val freedMb = max(measuredMb, (estimatedMb * 0.25).coerceAtMost(95.0))
-            val msg = String.format(
-                Locale.US,
-                "App '%s' optimizada en 2º plano: %.1f MB liberados.",
-                appName,
-                freedMb
-            )
-            Triple(true, freedMb, msg)
         } catch (ex: Exception) {
-            Triple(false, 0.0, "No se pudo optimizar '$appName': ${ex.message}")
+            return@withContext Triple(
+                false,
+                0.0,
+                "No se pudo enviar la solicitud de cierre a '$appName': ${ex.message}"
+            )
         }
+
+        val gainMb = measureAvailableGainMb(before)
+        Triple(true, gainMb, describeCloseRequest("Solicitud de cierre enviada a '$appName'.", gainMb))
     }
 
     private fun getCacheDirectories(): List<File> {
@@ -373,6 +355,16 @@ class OptimizerService(private val context: Context) {
         }
 
         return Triple(deleted, skipped, freedBytes)
+    }
+
+    companion object {
+        /** Tiempo para que el sistema termine de cerrar procesos antes de medir la memoria. */
+        private const val MEMORY_SETTLE_DELAY_MS = 750L
+
+        /** Por debajo de este aumento se informa que no hubo memoria liberada medible. */
+        private const val MIN_REPORTED_GAIN_MB = 0.1
+
+        private const val BYTES_PER_MB = 1024.0 * 1024.0
     }
 }
 
