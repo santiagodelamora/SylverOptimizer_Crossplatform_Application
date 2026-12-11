@@ -82,6 +82,11 @@ import kotlin.math.roundToInt
 
 private const val HISTORY_MAX_POINTS = 60
 
+/** "N/D" si el sistema no informa la temperatura de la batería. */
+private fun formatBatteryTemperature(celsius: Double?): String {
+    return celsius?.let { String.format(Locale.US, "%.1f °C", it) } ?: "N/D"
+}
+
 @Composable
 fun SylverOptimizerScreen(
     lifecycle: Lifecycle,
@@ -101,7 +106,8 @@ fun SylverOptimizerScreen(
     var showSettingsView by remember { mutableStateOf(false) }
     var showCpuInfoDialog by remember { mutableStateOf(false) }
 
-    var snapshot by remember { mutableStateOf(monitorService.createInitialSnapshot()) }
+    // Primera lectura real y síncrona, para no mostrar valores inventados al abrir la app
+    var snapshot by remember { mutableStateOf(monitorService.getMetricsSnapshot()) }
     val ramHistory = remember { mutableStateListOf<Double>().apply { repeat(HISTORY_MAX_POINTS) { add(0.0) } } }
     val cpuHistory = remember { mutableStateListOf<Double>().apply { repeat(HISTORY_MAX_POINTS) { add(0.0) } } }
     val activityLog = remember { mutableStateListOf<String>() }
@@ -456,6 +462,7 @@ fun SylverOptimizerScreen(
                 isBusyOptimizing = isBusyOptimizing,
                 canCloseOtherApps = canCloseOtherApps,
                 cpuFrequencyReadable = monitorService.cpuFrequencyReadable,
+                logicalCores = monitorService.logicalCores,
                 theme = activeTheme,
                 bannerGradient = bannerGradient,
                 onShowCpuInfo = { showCpuInfoDialog = true },
@@ -484,7 +491,6 @@ fun SylverOptimizerScreen(
                             sessionCleanedCacheMb += diskRes.freedDiskMb
                             addLog(diskRes.summaryMessage)
 
-                            monitorService.invalidatePackageCache()
                             snapshot = monitorService.getMetricsSnapshotAsync()
                             refreshProcessesList()
 
@@ -666,11 +672,7 @@ fun SylverOptimizerScreen(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = String.format(
-                            Locale.US,
-                            "Temperatura de Batería/SoC: %.1f °C",
-                            snapshot.batteryTempCelsius
-                        ),
+                        text = "Temperatura de la batería: " + formatBatteryTemperature(snapshot.batteryTempCelsius),
                         color = activeTheme.textSecondary,
                         fontSize = 12.sp
                     )
@@ -704,6 +706,7 @@ private fun DashboardContent(
     isBusyOptimizing: Boolean,
     canCloseOtherApps: Boolean,
     cpuFrequencyReadable: Boolean,
+    logicalCores: Int,
     theme: ColorThemeDefinition,
     bannerGradient: Brush,
     onShowCpuInfo: () -> Unit,
@@ -719,7 +722,7 @@ private fun DashboardContent(
 ) {
     val scrollState = rememberScrollState()
 
-    // "—" antes de la primera lectura; "N/D" si el dispositivo no deja leer cpufreq
+    // "—" si una lectura falla en un dispositivo legible; "N/D" si el dispositivo no deja leer cpufreq
     val cpuFrequencyText = snapshot.cpuFrequencyPercent?.let { String.format(Locale.US, "%.0f%%", it) }
         ?: if (cpuFrequencyReadable) "—" else "N/D"
 
@@ -1118,22 +1121,15 @@ private fun DashboardContent(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 MetricDetailTile(
-                    label = "Apps Activas",
-                    value = snapshot.activePackageCount.toString(),
-                    valueColor = theme.textPrimary,
-                    theme = theme,
-                    modifier = Modifier.weight(1f)
-                )
-                MetricDetailTile(
-                    label = "Hilos (Threads)",
-                    value = snapshot.threadCount.toString(),
+                    label = "Núcleos",
+                    value = logicalCores.toString(),
                     valueColor = theme.accentSecondary,
                     theme = theme,
                     modifier = Modifier.weight(1f)
                 )
                 MetricDetailTile(
                     label = "Temp. Batería",
-                    value = String.format(Locale.US, "%.1f °C", snapshot.batteryTempCelsius),
+                    value = formatBatteryTemperature(snapshot.batteryTempCelsius),
                     valueColor = theme.textPrimary,
                     theme = theme,
                     modifier = Modifier.weight(1f)
