@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Environment
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -21,8 +22,7 @@ data class RamOptimizationResult(
     val success: Boolean,
     val closeRequestsSent: Int,
     val freedRamMb: Double,
-    val summaryMessage: String,
-    val optimizedPackages: List<String> = emptyList()
+    val summaryMessage: String
 )
 
 data class DiskCacheScanResult(
@@ -43,6 +43,19 @@ class OptimizerService(private val context: Context) {
 
     private val activityManager =
         context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+
+    /**
+     * true si el sistema permite cerrar procesos en segundo plano de otras apps. Desde Android 14
+     * (API 34), killBackgroundProcesses() solo afecta a la propia app, sin importar el targetSdk.
+     */
+    val canCloseOtherApps: Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+
+    private fun unsupportedResult() = RamOptimizationResult(
+        success = false,
+        closeRequestsSent = 0,
+        freedRamMb = 0.0,
+        summaryMessage = UNSUPPORTED_MESSAGE
+    )
 
     private fun getAvailableMemoryBytes(): Long {
         val memInfo = ActivityManager.MemoryInfo()
@@ -78,8 +91,12 @@ class OptimizerService(private val context: Context) {
      * ActivityManager.killBackgroundProcesses() y mide cuánto subió la memoria disponible.
      */
     suspend fun releaseRamWorkingSetsAsync(): RamOptimizationResult = withContext(Dispatchers.IO) {
+        if (!canCloseOtherApps) {
+            return@withContext unsupportedResult()
+        }
+
         val availBefore = getAvailableMemoryBytes()
-        val requestedPackages = mutableListOf<String>()
+        var requestsSent = 0
         val ownPackage = context.packageName
 
         try {
@@ -96,7 +113,7 @@ class OptimizerService(private val context: Context) {
 
                 try {
                     activityManager.killBackgroundProcesses(app.packageName)
-                    requestedPackages.add(app.packageName)
+                    requestsSent++
                 } catch (_: Exception) {
                 }
             }
@@ -108,17 +125,16 @@ class OptimizerService(private val context: Context) {
             String.format(
                 Locale.US,
                 "Solicitud de cierre enviada a %d apps en 2º plano.",
-                requestedPackages.size
+                requestsSent
             ),
             gainMb
         )
 
         RamOptimizationResult(
             success = true,
-            closeRequestsSent = requestedPackages.size,
+            closeRequestsSent = requestsSent,
             freedRamMb = gainMb,
-            summaryMessage = summary,
-            optimizedPackages = requestedPackages
+            summaryMessage = summary
         )
     }
 
@@ -127,8 +143,12 @@ class OptimizerService(private val context: Context) {
      * cuánto subió la memoria disponible.
      */
     suspend fun purgeRamStandbyCacheAsync(): RamOptimizationResult = withContext(Dispatchers.IO) {
+        if (!canCloseOtherApps) {
+            return@withContext unsupportedResult()
+        }
+
         val availBefore = getAvailableMemoryBytes()
-        val requestedPackages = mutableListOf<String>()
+        var requestsSent = 0
         val ownPackage = context.packageName
 
         try {
@@ -141,7 +161,7 @@ class OptimizerService(private val context: Context) {
                 ) {
                     try {
                         activityManager.killBackgroundProcesses(app.packageName)
-                        requestedPackages.add(app.packageName)
+                        requestsSent++
                     } catch (_: Exception) {
                     }
                 }
@@ -154,17 +174,16 @@ class OptimizerService(private val context: Context) {
             String.format(
                 Locale.US,
                 "Solicitud de cierre enviada a %d apps de usuario en caché.",
-                requestedPackages.size
+                requestsSent
             ),
             gainMb
         )
 
         RamOptimizationResult(
             success = true,
-            closeRequestsSent = requestedPackages.size,
+            closeRequestsSent = requestsSent,
             freedRamMb = gainMb,
-            summaryMessage = msg,
-            optimizedPackages = requestedPackages
+            summaryMessage = msg
         )
     }
 
@@ -176,6 +195,10 @@ class OptimizerService(private val context: Context) {
         packageName: String,
         appName: String
     ): Triple<Boolean, Double, String> = withContext(Dispatchers.IO) {
+        if (!canCloseOtherApps) {
+            return@withContext Triple(false, 0.0, UNSUPPORTED_MESSAGE)
+        }
+
         val before = getAvailableMemoryBytes()
         try {
             activityManager.killBackgroundProcesses(packageName)
@@ -365,6 +388,10 @@ class OptimizerService(private val context: Context) {
         private const val MIN_REPORTED_GAIN_MB = 0.1
 
         private const val BYTES_PER_MB = 1024.0 * 1024.0
+
+        private const val UNSUPPORTED_MESSAGE =
+            "Android 14 o superior no permite que una app cierre procesos de otras apps: " +
+                "el sistema los administra y libera la RAM cuando la necesita."
     }
 }
 
