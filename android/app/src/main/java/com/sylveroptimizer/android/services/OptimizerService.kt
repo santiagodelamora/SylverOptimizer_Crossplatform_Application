@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
-import android.os.Environment
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -35,7 +34,6 @@ data class DiskCacheCleanResult(
     val filesDeleted: Int,
     val filesSkipped: Int,
     val freedDiskMb: Double,
-    val residualsCleaned: Boolean,
     val summaryMessage: String
 )
 
@@ -214,10 +212,14 @@ class OptimizerService(private val context: Context) {
         Triple(true, gainMb, describeCloseRequest("Solicitud de cierre enviada a '$appName'.", gainMb))
     }
 
-    private fun getCacheDirectories(): List<File> {
+    /**
+     * Carpetas de caché de esta app. Una app normal no puede limpiar la caché de otras apps; para
+     * eso está el gestor de almacenamiento del sistema. codeCacheDir no se incluye: guarda código
+     * optimizado que la app puede estar usando.
+     */
+    private fun getOwnCacheDirectories(): List<File> {
         val dirs = mutableListOf<File>()
         context.cacheDir?.let { if (it.exists()) dirs.add(it) }
-        context.codeCacheDir?.let { if (it.exists()) dirs.add(it) }
         context.externalCacheDirs?.forEach { dir ->
             if (dir != null && dir.exists()) {
                 dirs.add(dir)
@@ -227,38 +229,22 @@ class OptimizerService(private val context: Context) {
     }
 
     /**
-     * Escanea los directorios de caché temporal y archivos residuales (.tmp, .log) accesibles.
+     * Mide la caché de SylverOptimizer (interna y externa).
      */
-    suspend fun scanSystemCacheAsync(): DiskCacheScanResult = withContext(Dispatchers.IO) {
+    suspend fun scanAppCacheAsync(): DiskCacheScanResult = withContext(Dispatchers.IO) {
         var count = 0
         var totalBytes = 0L
 
-        for (dir in getCacheDirectories()) {
+        for (dir in getOwnCacheDirectories()) {
             val (c, b) = scanDirectorySafe(dir)
             count += c
             totalBytes += b
         }
 
-        // Escanear archivos .tmp / .log en Descargas si son accesibles
-        try {
-            val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            if (downloads != null && downloads.exists() && downloads.canRead()) {
-                downloads.listFiles()?.forEach { file ->
-                    if (file.isFile && (file.name.endsWith(".tmp", ignoreCase = true) ||
-                            file.name.endsWith(".log", ignoreCase = true))
-                    ) {
-                        count++
-                        totalBytes += file.length()
-                    }
-                }
-            }
-        } catch (_: Exception) {
-        }
-
         val mb = totalBytes.toDouble() / (1024.0 * 1024.0)
         val details = String.format(
             Locale.US,
-            "Caché detectada: %.2f MB en %d archivos temporales/residuales.",
+            "Caché de SylverOptimizer: %.2f MB en %d archivos.",
             mb,
             count
         )
@@ -290,63 +276,36 @@ class OptimizerService(private val context: Context) {
     }
 
     /**
-     * Limpia archivos de caché temporal y archivos residuales (.tmp, .log) de forma segura.
+     * Borra la caché de SylverOptimizer (interna y externa).
      */
-    suspend fun cleanSystemCacheAsync(deepCleanResiduals: Boolean = true): DiskCacheCleanResult =
-        withContext(Dispatchers.IO) {
-            var deleted = 0
-            var skipped = 0
-            var freedBytes = 0L
+    suspend fun cleanAppCacheAsync(): DiskCacheCleanResult = withContext(Dispatchers.IO) {
+        var deleted = 0
+        var skipped = 0
+        var freedBytes = 0L
 
-            for (dir in getCacheDirectories()) {
-                val res = cleanDirectorySafe(dir, deleteRoot = false)
-                deleted += res.first
-                skipped += res.second
-                freedBytes += res.third
-            }
-
-            if (deepCleanResiduals) {
-                try {
-                    val downloads =
-                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                    if (downloads != null && downloads.exists() && downloads.canWrite()) {
-                        downloads.listFiles()?.forEach { file ->
-                            if (file.isFile && (file.name.endsWith(".tmp", ignoreCase = true) ||
-                                    file.name.endsWith(".log", ignoreCase = true))
-                            ) {
-                                val len = file.length()
-                                if (file.delete()) {
-                                    freedBytes += len
-                                    deleted++
-                                } else {
-                                    skipped++
-                                }
-                            }
-                        }
-                    }
-                } catch (_: Exception) {
-                }
-            }
-
-            val freedMb = freedBytes.toDouble() / (1024.0 * 1024.0)
-            val residualSuffix = if (deepCleanResiduals) " + residuales .tmp/.log barridos" else ""
-            val msg = String.format(
-                Locale.US,
-                "Caché limpiada: %.2f MB eliminados (%d archivos borrados, %d omitidos%s).",
-                freedMb,
-                deleted,
-                skipped,
-                residualSuffix
-            )
-
-            DiskCacheCleanResult(
-                filesDeleted = deleted,
-                filesSkipped = skipped,
-                freedDiskMb = freedMb,
-                residualsCleaned = deepCleanResiduals,
-                summaryMessage = msg
-            )
+        for (dir in getOwnCacheDirectories()) {
+            val res = cleanDirectorySafe(dir, deleteRoot = false)
+            deleted += res.first
+            skipped += res.second
+            freedBytes += res.third
         }
+
+        val freedMb = freedBytes.toDouble() / (1024.0 * 1024.0)
+        val msg = String.format(
+            Locale.US,
+            "Caché de SylverOptimizer limpiada: %.2f MB eliminados (%d archivos borrados, %d omitidos).",
+            freedMb,
+            deleted,
+            skipped
+        )
+
+        DiskCacheCleanResult(
+            filesDeleted = deleted,
+            filesSkipped = skipped,
+            freedDiskMb = freedMb,
+            summaryMessage = msg
+        )
+    }
 
     private fun cleanDirectorySafe(dir: File, deleteRoot: Boolean): Triple<Int, Int, Long> {
         var deleted = 0

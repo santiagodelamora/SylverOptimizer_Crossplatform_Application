@@ -8,7 +8,6 @@ data class AppSettingsData(
     var autoOptimizeEnabled: Boolean = false,
     var autoOptimizeThresholdPercent: Int = 85,
     var telemetryIntervalMs: Int = 1000,
-    var deepCleanResiduals: Boolean = true,
     var purgeCachedAppsOnOneClick: Boolean = true
 )
 
@@ -73,8 +72,8 @@ class AppSettingsService(context: Context) {
             .putBoolean(KEY_AUTO_OPTIMIZE, current.autoOptimizeEnabled)
             .putInt(KEY_AUTO_THRESHOLD, current.autoOptimizeThresholdPercent)
             .putInt(KEY_TELEMETRY_INTERVAL, current.telemetryIntervalMs)
-            .putBoolean(KEY_DEEP_CLEAN_RESIDUALS, current.deepCleanResiduals)
             .putBoolean(KEY_PURGE_CACHED_ONE_CLICK, current.purgeCachedAppsOnOneClick)
+            .remove(KEY_LEGACY_DEEP_CLEAN_RESIDUALS)
             .apply()
     }
 
@@ -94,7 +93,6 @@ class AppSettingsService(context: Context) {
             autoOptimizeEnabled = prefs.getBoolean(KEY_AUTO_OPTIMIZE, false),
             autoOptimizeThresholdPercent = threshold,
             telemetryIntervalMs = interval,
-            deepCleanResiduals = prefs.getBoolean(KEY_DEEP_CLEAN_RESIDUALS, true),
             purgeCachedAppsOnOneClick = prefs.getBoolean(KEY_PURGE_CACHED_ONE_CLICK, true)
         )
     }
@@ -105,8 +103,10 @@ class AppSettingsService(context: Context) {
         private const val KEY_AUTO_OPTIMIZE = "auto_optimize_enabled"
         private const val KEY_AUTO_THRESHOLD = "auto_optimize_threshold"
         private const val KEY_TELEMETRY_INTERVAL = "telemetry_interval_ms"
-        private const val KEY_DEEP_CLEAN_RESIDUALS = "deep_clean_residuals"
         private const val KEY_PURGE_CACHED_ONE_CLICK = "purge_cached_one_click"
+
+        /** Opción eliminada (barrido de .tmp/.log en Descargas); se borra de las preferencias al guardar. */
+        private const val KEY_LEGACY_DEEP_CLEAN_RESIDUALS = "deep_clean_residuals"
 
         private fun hex(hexString: String): Color {
             val clean = hexString.removePrefix("#")

@@ -2,6 +2,7 @@ package com.sylveroptimizer.android.ui
 
 import android.content.Intent
 import android.net.Uri
+import android.os.storage.StorageManager
 import android.provider.Settings
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -129,9 +130,9 @@ fun SylverOptimizerScreen(
     var lastActionBannerText by remember {
         mutableStateOf(
             if (canCloseOtherApps) {
-                "Listo para liberar memoria RAM en 2º plano, purgar apps en espera y limpiar caché temporal de Android."
+                "Listo para liberar memoria RAM en 2º plano, purgar apps en espera y limpiar la caché de la app."
             } else {
-                "Listo para monitorear la memoria y la CPU y limpiar caché temporal de Android."
+                "Listo para monitorear la memoria y la CPU. Para liberar espacio, usa el gestor de almacenamiento de Android."
             }
         )
     }
@@ -161,6 +162,24 @@ fun SylverOptimizerScreen(
         val list = withContext(Dispatchers.IO) { monitorService.getRecentlyUsedApps(12) }
         topProcesses.clear()
         topProcesses.addAll(list)
+    }
+
+    // Gestor de almacenamiento del sistema: el único que puede liberar caché de otras apps
+    fun openStorageManager() {
+        val intents = listOf(
+            Intent(StorageManager.ACTION_MANAGE_STORAGE),
+            Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS)
+        )
+        for (intent in intents) {
+            try {
+                context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                addLog("Abriendo el gestor de almacenamiento de Android.")
+                return
+            } catch (_: Exception) {
+                // Algunos fabricantes no implementan ACTION_MANAGE_STORAGE: se prueba la siguiente
+            }
+        }
+        addLog("No se pudo abrir el gestor de almacenamiento de Android.")
     }
 
     suspend fun executeReleaseRam() {
@@ -216,7 +235,7 @@ fun SylverOptimizerScreen(
             addLog("Este dispositivo no permite leer la frecuencia de la CPU (cpufreq en sysfs): se muestra N/D.")
         }
         refreshProcessesList()
-        val initialScan = optimizerService.scanSystemCacheAsync()
+        val initialScan = optimizerService.scanAppCacheAsync()
         diskCacheSizeText = String.format(Locale.US, "%.2f MB", initialScan.totalSizeMb)
     }
 
@@ -468,7 +487,6 @@ fun SylverOptimizerScreen(
                 sessionCleanedCacheText = formatSessionCounter(sessionCleanedCacheMb),
                 diskCacheSizeText = diskCacheSizeText,
                 lastActionBannerText = lastActionBannerText,
-                deepCleanResiduals = currentSettings.deepCleanResiduals,
                 isBusyOptimizing = isBusyOptimizing,
                 canCloseOtherApps = canCloseOtherApps,
                 hasUsageAccess = hasUsageAccess,
@@ -479,49 +497,42 @@ fun SylverOptimizerScreen(
                 onShowCpuInfo = { showCpuInfoDialog = true },
                 onOneClickOptimize = {
                     if (isBusyOptimizing) return@DashboardContent
+                    if (!canCloseOtherApps) {
+                        openStorageManager()
+                        return@DashboardContent
+                    }
                     scope.launch {
                         isBusyOptimizing = true
                         try {
                             addLog("=== Iniciando Optimización Integral 1-Clic ===")
 
-                            var totalRamGain = 0.0
-                            if (canCloseOtherApps) {
-                                val ramRes = optimizerService.releaseRamWorkingSetsAsync()
-                                totalRamGain += ramRes.freedRamMb
-                                addLog(ramRes.summaryMessage)
+                            val ramRes = optimizerService.releaseRamWorkingSetsAsync()
+                            var totalRamGain = ramRes.freedRamMb
+                            addLog(ramRes.summaryMessage)
 
-                                if (currentSettings.purgeCachedAppsOnOneClick) {
-                                    val standbyRes = optimizerService.purgeRamStandbyCacheAsync()
-                                    totalRamGain += standbyRes.freedRamMb
-                                    addLog(standbyRes.summaryMessage)
-                                }
-                                sessionFreedRamMb += totalRamGain
+                            if (currentSettings.purgeCachedAppsOnOneClick) {
+                                val standbyRes = optimizerService.purgeRamStandbyCacheAsync()
+                                totalRamGain += standbyRes.freedRamMb
+                                addLog(standbyRes.summaryMessage)
                             }
+                            sessionFreedRamMb += totalRamGain
 
-                            val diskRes = optimizerService.cleanSystemCacheAsync(currentSettings.deepCleanResiduals)
+                            val diskRes = optimizerService.cleanAppCacheAsync()
                             sessionCleanedCacheMb += diskRes.freedDiskMb
                             addLog(diskRes.summaryMessage)
 
                             snapshot = monitorService.getMetricsSnapshotAsync()
                             refreshProcessesList()
 
-                            val postScan = optimizerService.scanSystemCacheAsync()
+                            val postScan = optimizerService.scanAppCacheAsync()
                             diskCacheSizeText = String.format(Locale.US, "%.2f MB", postScan.totalSizeMb)
 
-                            lastActionBannerText = if (canCloseOtherApps) {
-                                String.format(
-                                    Locale.US,
-                                    "✅ Optimización completada: memoria disponible +%.1f MB y %.2f MB de caché eliminados.",
-                                    totalRamGain,
-                                    diskRes.freedDiskMb
-                                )
-                            } else {
-                                String.format(
-                                    Locale.US,
-                                    "✅ Limpieza completada: %.2f MB de caché eliminados.",
-                                    diskRes.freedDiskMb
-                                )
-                            }
+                            lastActionBannerText = String.format(
+                                Locale.US,
+                                "✅ Optimización completada: memoria disponible +%.1f MB y %.2f MB de caché de la app eliminados.",
+                                totalRamGain,
+                                diskRes.freedDiskMb
+                            )
                             addLog("=== Optimización Integral 1-Clic finalizada con éxito ===")
                         } finally {
                             isBusyOptimizing = false
@@ -553,7 +564,7 @@ fun SylverOptimizerScreen(
                         isBusyOptimizing = true
                         try {
                             diskCacheSizeText = "Escaneando..."
-                            val scan = optimizerService.scanSystemCacheAsync()
+                            val scan = optimizerService.scanAppCacheAsync()
                             diskCacheSizeText = String.format(Locale.US, "%.2f MB", scan.totalSizeMb)
                             lastActionBannerText = "🔍 ${scan.detailsMessage}"
                             addLog(scan.detailsMessage)
@@ -567,18 +578,19 @@ fun SylverOptimizerScreen(
                     scope.launch {
                         isBusyOptimizing = true
                         try {
-                            val clean = optimizerService.cleanSystemCacheAsync(currentSettings.deepCleanResiduals)
+                            val clean = optimizerService.cleanAppCacheAsync()
                             sessionCleanedCacheMb += clean.freedDiskMb
                             lastActionBannerText = "✅ ${clean.summaryMessage}"
                             addLog(clean.summaryMessage)
 
-                            val scanAfter = optimizerService.scanSystemCacheAsync()
+                            val scanAfter = optimizerService.scanAppCacheAsync()
                             diskCacheSizeText = String.format(Locale.US, "%.2f MB", scanAfter.totalSizeMb)
                         } finally {
                             isBusyOptimizing = false
                         }
                     }
                 },
+                onOpenStorageManager = { openStorageManager() },
                 onTrimSingleProcess = { item ->
                     scope.launch {
                         val (ok, freedMb, msg) = optimizerService.trimSingleProcess(item.packageName, item.appName)
@@ -713,7 +725,6 @@ private fun DashboardContent(
     sessionCleanedCacheText: String,
     diskCacheSizeText: String,
     lastActionBannerText: String,
-    deepCleanResiduals: Boolean,
     isBusyOptimizing: Boolean,
     canCloseOtherApps: Boolean,
     hasUsageAccess: Boolean,
@@ -727,6 +738,7 @@ private fun DashboardContent(
     onPurgeStandby: () -> Unit,
     onScanDiskCache: () -> Unit,
     onCleanDiskCache: () -> Unit,
+    onOpenStorageManager: () -> Unit,
     onTrimSingleProcess: (RecentAppItem) -> Unit,
     onOpenAppSettings: (RecentAppItem) -> Unit,
     onRefreshProcesses: () -> Unit,
@@ -868,11 +880,11 @@ private fun DashboardContent(
                 contentPadding = PaddingValues(vertical = 12.dp)
             ) {
                 Text(
+                    // En Android 14+ la acción útil es el gestor de almacenamiento del sistema
                     text = when {
-                        isBusyOptimizing && canCloseOtherApps -> "⏳ OPTIMIZANDO SISTEMA..."
-                        isBusyOptimizing -> "⏳ LIMPIANDO CACHÉ..."
-                        canCloseOtherApps -> "🚀 OPTIMIZAR TODO (1-CLIC)"
-                        else -> "🧹 LIMPIAR CACHÉ (1-CLIC)"
+                        !canCloseOtherApps -> "📦 LIBERAR ESPACIO (ANDROID)"
+                        isBusyOptimizing -> "⏳ OPTIMIZANDO SISTEMA..."
+                        else -> "🚀 OPTIMIZAR TODO (1-CLIC)"
                     },
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.Bold
@@ -1069,7 +1081,7 @@ private fun DashboardContent(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "PROCESADOR (CPU / SoC) & CACHÉ DEL SISTEMA",
+                    text = "PROCESADOR (CPU / SoC) & CACHÉ DE LA APP",
                     color = theme.textSecondary,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
@@ -1147,7 +1159,7 @@ private fun DashboardContent(
                     modifier = Modifier.weight(1f)
                 )
                 MetricDetailTile(
-                    label = "Caché Temp.",
+                    label = "Caché App",
                     value = diskCacheSizeText,
                     valueColor = ColorWarningAmber,
                     theme = theme,
@@ -1172,7 +1184,7 @@ private fun DashboardContent(
                     )
                 ) {
                     Text(
-                        text = "🔍 Analizar Caché",
+                        text = "🔍 Analizar",
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -1190,15 +1202,40 @@ private fun DashboardContent(
                     )
                 ) {
                     Text(
-                        text = if (deepCleanResiduals) {
-                            "🗑️ Limpiar Caché + Residuales"
-                        } else {
-                            "🗑️ Limpiar Caché Temporal"
-                        },
+                        text = "🗑️ Limpiar caché de la app",
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "Android no permite que una app borre la caché de otras apps. " +
+                    "Para liberar espacio en todo el teléfono, usa el gestor de almacenamiento de Android.",
+                color = theme.textMuted,
+                fontSize = 10.5.sp
+            )
+
+            // En Android 14+ el botón principal ya abre el gestor de almacenamiento
+            if (canCloseOtherApps) {
+                Spacer(modifier = Modifier.height(6.dp))
+                OutlinedButton(
+                    onClick = onOpenStorageManager,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(7.dp),
+                    border = BorderStroke(1.dp, theme.secondaryButtonBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = theme.secondaryButtonBg,
+                        contentColor = theme.textPrimary
+                    )
+                ) {
+                    Text(
+                        text = "📦 Liberar espacio (Ajustes de Android)",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold
                     )
                 }
             }
@@ -1719,7 +1756,7 @@ private fun SettingsContent(
             }
         }
 
-        // Caché del Sistema y Frecuencia de Monitoreo
+        // Frecuencia de Monitoreo
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1730,48 +1767,11 @@ private fun SettingsContent(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
-                text = "⚡ CACHÉ DEL SISTEMA Y MONITOREO EN TIEMPO REAL",
+                text = "⚡ MONITOREO EN TIEMPO REAL",
                 color = activeTheme.textSecondary,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold
             )
-
-            // Barrido profundo de residuales
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(activeTheme.subCardBg)
-                    .border(1.dp, activeTheme.subCardBorder, RoundedCornerShape(8.dp))
-                    .clickable {
-                        val next = !currentSettings.deepCleanResiduals
-                        onUpdateSettings(
-                            currentSettings.copy(deepCleanResiduals = next),
-                            null
-                        )
-                    }
-                    .padding(12.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(
-                        checked = currentSettings.deepCleanResiduals,
-                        onCheckedChange = null,
-                        colors = CheckboxDefaults.colors(
-                            checkedColor = activeTheme.accentPrimary,
-                            uncheckedColor = activeTheme.textSecondary,
-                            checkmarkColor = activeTheme.accentPrimaryButtonFg
-                        ),
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Incluir limpieza de archivos residuales (.tmp / .log)",
-                        color = activeTheme.textPrimary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
 
             // Frecuencia de actualización
             Column(
