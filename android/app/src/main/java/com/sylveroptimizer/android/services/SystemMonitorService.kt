@@ -14,7 +14,6 @@ import android.os.Process
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.util.Locale
 import kotlin.math.max
 
 /**
@@ -39,12 +38,14 @@ data class SystemMetricsSnapshot(
     val batteryTempCelsius: Double?
 )
 
-data class ProcessMemoryItem(
+/**
+ * App usada recientemente según UsageStatsManager. Android no deja que una app vea la RAM de otras,
+ * así que la lista muestra el último uso real en vez de una estimación de memoria.
+ */
+data class RecentAppItem(
     val packageName: String,
     val appName: String,
-    val estimatedMb: Double,
-    val formattedRam: String,
-    val isSystemApp: Boolean
+    val lastUsedMs: Long
 )
 
 class SystemMonitorService(private val context: Context) {
@@ -236,87 +237,74 @@ class SystemMonitorService(private val context: Context) {
     }
 
     /**
-     * Obtiene las aplicaciones activas / en caché con mayor impacto en memoria.
-     * Utiliza UsageStatsManager si el permiso está activo, o la lista de paquetes activos no detenidos.
+     * Apps que el usuario puede abrir, usadas en las últimas [RECENT_WINDOW_HOURS] horas y no
+     * detenidas, de la más reciente a la más antigua. Requiere el permiso Acceso a Uso: sin él
+     * devuelve una lista vacía, porque Android no deja saber qué apps están en memoria ni cuánta RAM usan.
      */
-    fun getTopRamProcesses(limit: Int = 12): List<ProcessMemoryItem> {
-        val pm = context.packageManager
-        val ownPkg = context.packageName
-        val results = mutableListOf<ProcessMemoryItem>()
-        val now = System.currentTimeMillis()
-        val hasUsage = hasUsageStatsPermission()
-
-        try {
-            val recentPackages = mutableMapOf<String, Long>()
-            if (hasUsage) {
-                val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
-                val stats = usm.queryUsageStats(
-                    UsageStatsManager.INTERVAL_DAILY,
-                    now - 1000L * 60L * 60L * 12L,
-                    now
-                )
-                stats?.forEach { stat ->
-                    if (stat.packageName != ownPkg && stat.lastTimeUsed > 0) {
-                        recentPackages[stat.packageName] = max(
-                            recentPackages[stat.packageName] ?: 0L,
-                            stat.lastTimeUsed
-                        )
-                    }
-                }
-            }
-
-            val installedApps = pm.getInstalledApplications(0)
-            val activeCandidates = installedApps.filter { app ->
-                if (app.packageName == ownPkg || (app.flags and ApplicationInfo.FLAG_STOPPED) != 0) {
-                    false
-                } else if (hasUsage && recentPackages.isNotEmpty()) {
-                    recentPackages.containsKey(app.packageName)
-                } else {
-                    (app.flags and ApplicationInfo.FLAG_SYSTEM) == 0
-                }
-            }
-
-            for (app in activeCandidates) {
-                val label = try {
-                    pm.getApplicationLabel(app).toString()
-                } catch (_: Exception) {
-                    app.packageName.substringAfterLast('.')
-                }
-
-                val isSystem = (app.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-                val apkFile = try {
-                    File(app.sourceDir ?: "")
-                } catch (_: Exception) {
-                    null
-                }
-                val apkMb = if (apkFile != null && apkFile.exists()) {
-                    apkFile.length().toDouble() / (1024.0 * 1024.0)
-                } else {
-                    42.0
-                }
-
-                val recencyBoost = if (recentPackages.containsKey(app.packageName)) 1.35 else 0.85
-                val estimatedWorkingSetMb = ((apkMb * 1.4 + 48.0) * recencyBoost).coerceIn(28.0, 680.0)
-
-                results.add(
-                    ProcessMemoryItem(
-                        packageName = app.packageName,
-                        appName = label,
-                        estimatedMb = estimatedWorkingSetMb,
-                        formattedRam = String.format(Locale.US, "%.1f MB", estimatedWorkingSetMb),
-                        isSystemApp = isSystem
-                    )
-                )
-            }
-        } catch (_: Exception) {
+    fun getRecentlyUsedApps(limit: Int = 12): List<RecentAppItem> {
+        if (!hasUsageStatsPermission()) {
+            return emptyList()
         }
 
-        return results
-            .sortedWith(
-                compareByDescending<ProcessMemoryItem> { !it.isSystemApp }
-                    .thenByDescending { it.estimatedMb }
-            )
-            .take(limit)
+        val pm = context.packageManager
+        val ownPkg = context.packageName
+        val now = System.currentTimeMillis()
+        val windowStart = now - RECENT_WINDOW_HOURS * 60L * 60L * 1000L
+
+        return try {
+            val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+            val lastUsedByPackage = mutableMapOf<String, Long>()
+
+            // Los buckets diarios pueden empezar antes de la ventana: se filtra por la fecha de último uso
+            usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, windowStart, now)?.forEach { stat ->
+                if (stat.packageName != ownPkg && stat.lastTimeUsed >= windowStart) {
+                    lastUsedByPackage[stat.packageName] =
+                        max(lastUsedByPackage[stat.packageName] ?: 0L, stat.lastTimeUsed)
+                }
+            }
+
+            lastUsedByPackage.entries
+                .sortedByDescending { it.value }
+                .asSequence()
+                .mapNotNull { (pkg, lastUsed) ->
+                    val app = getApplicationInfoOrNull(pm, pkg) ?: return@mapNotNull null
+                    val isStopped = (app.flags and ApplicationInfo.FLAG_STOPPED) != 0
+
+                    // Solo apps con ícono para abrir: deja fuera servicios y la interfaz del sistema
+                    if (isStopped || pm.getLaunchIntentForPackage(pkg) == null) {
+                        return@mapNotNull null
+                    }
+
+                    val label = try {
+                        pm.getApplicationLabel(app).toString()
+                    } catch (_: Exception) {
+                        pkg.substringAfterLast('.')
+                    }
+                    RecentAppItem(packageName = pkg, appName = label, lastUsedMs = lastUsed)
+                }
+                .take(limit)
+                .toList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun getApplicationInfoOrNull(pm: PackageManager, packageName: String): ApplicationInfo? {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getApplicationInfo(packageName, PackageManager.ApplicationInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getApplicationInfo(packageName, 0)
+            }
+        } catch (_: PackageManager.NameNotFoundException) {
+            null
+        }
+    }
+
+    companion object {
+        /** Ventana de la lista de apps usadas recientemente. */
+        const val RECENT_WINDOW_HOURS = 12L
     }
 }
 

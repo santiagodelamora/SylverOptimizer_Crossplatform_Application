@@ -67,7 +67,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.sylveroptimizer.android.services.AppSettingsService
 import com.sylveroptimizer.android.services.ColorThemeDefinition
 import com.sylveroptimizer.android.services.OptimizerService
-import com.sylveroptimizer.android.services.ProcessMemoryItem
+import com.sylveroptimizer.android.services.RecentAppItem
 import com.sylveroptimizer.android.services.SystemMetricsSnapshot
 import com.sylveroptimizer.android.services.SystemMonitorService
 import kotlinx.coroutines.Dispatchers
@@ -81,6 +81,16 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 private const val HISTORY_MAX_POINTS = 60
+
+/** Tiempo desde el último uso de una app: "ahora", "hace 5 min" o "hace 3 h". */
+private fun formatLastUsed(lastUsedMs: Long): String {
+    val minutes = ((System.currentTimeMillis() - lastUsedMs) / 60_000L).coerceAtLeast(0L)
+    return when {
+        minutes < 1L -> "ahora"
+        minutes < 60L -> "hace $minutes min"
+        else -> "hace ${minutes / 60L} h"
+    }
+}
 
 /** "N/D" si el sistema no informa la temperatura de la batería. */
 private fun formatBatteryTemperature(celsius: Double?): String {
@@ -111,7 +121,7 @@ fun SylverOptimizerScreen(
     val ramHistory = remember { mutableStateListOf<Double>().apply { repeat(HISTORY_MAX_POINTS) { add(0.0) } } }
     val cpuHistory = remember { mutableStateListOf<Double>().apply { repeat(HISTORY_MAX_POINTS) { add(0.0) } } }
     val activityLog = remember { mutableStateListOf<String>() }
-    val topProcesses = remember { mutableStateListOf<ProcessMemoryItem>() }
+    val topProcesses = remember { mutableStateListOf<RecentAppItem>() }
 
     var sessionFreedRamMb by remember { mutableDoubleStateOf(0.0) }
     var sessionCleanedCacheMb by remember { mutableDoubleStateOf(0.0) }
@@ -148,7 +158,7 @@ fun SylverOptimizerScreen(
 
     suspend fun refreshProcessesList() {
         hasUsageAccess = monitorService.hasUsageStatsPermission()
-        val list = withContext(Dispatchers.IO) { monitorService.getTopRamProcesses(12) }
+        val list = withContext(Dispatchers.IO) { monitorService.getRecentlyUsedApps(12) }
         topProcesses.clear()
         topProcesses.addAll(list)
     }
@@ -177,9 +187,9 @@ fun SylverOptimizerScreen(
                     hasUsageAccess = updatedAccess
                     addLog(
                         if (updatedAccess) {
-                            "Permiso de Acceso a Uso concedido: Detección precisa de apps en 2º plano activada."
+                            "Permiso de Acceso a Uso concedido: lista de apps usadas recientemente activada."
                         } else {
-                            "Permiso de Acceso a Uso desactivado: Usando detección estándar."
+                            "Permiso de Acceso a Uso desactivado: la lista de apps usadas recientemente queda vacía."
                         }
                     )
                 }
@@ -195,9 +205,9 @@ fun SylverOptimizerScreen(
         onThemeChanged(activeTheme)
         addLog("SylverOptimizer iniciado en Android. Monitoreando RAM (/proc/meminfo) y frecuencias de CPU.")
         if (hasUsageAccess) {
-            addLog("Permiso de Acceso a Uso activo: Detección detallada de apps en 2º plano habilitada.")
+            addLog("Permiso de Acceso a Uso activo: lista de apps usadas recientemente habilitada.")
         } else {
-            addLog("Modo Estándar activo: Puedes conceder 'Acceso a Uso' arriba a la derecha para mayor precisión de procesos.")
+            addLog("Sin permiso de Acceso a Uso: concédelo arriba a la derecha para ver las apps usadas recientemente.")
         }
         if (!canCloseOtherApps) {
             addLog("Android 14 o superior: liberar RAM de otras apps no está disponible; el sistema administra los procesos en 2º plano.")
@@ -461,6 +471,7 @@ fun SylverOptimizerScreen(
                 deepCleanResiduals = currentSettings.deepCleanResiduals,
                 isBusyOptimizing = isBusyOptimizing,
                 canCloseOtherApps = canCloseOtherApps,
+                hasUsageAccess = hasUsageAccess,
                 cpuFrequencyReadable = monitorService.cpuFrequencyReadable,
                 logicalCores = monitorService.logicalCores,
                 theme = activeTheme,
@@ -599,7 +610,7 @@ fun SylverOptimizerScreen(
                 onRefreshProcesses = {
                     scope.launch {
                         refreshProcessesList()
-                        addLog("Lista de aplicaciones en segundo plano actualizada.")
+                        addLog("Lista de apps usadas recientemente actualizada.")
                     }
                 },
                 onClearLog = {
@@ -696,7 +707,7 @@ private fun DashboardContent(
     snapshot: SystemMetricsSnapshot,
     ramHistory: List<Double>,
     cpuHistory: List<Double>,
-    topProcesses: List<ProcessMemoryItem>,
+    topProcesses: List<RecentAppItem>,
     activityLog: List<String>,
     sessionFreedRamText: String,
     sessionCleanedCacheText: String,
@@ -705,6 +716,7 @@ private fun DashboardContent(
     deepCleanResiduals: Boolean,
     isBusyOptimizing: Boolean,
     canCloseOtherApps: Boolean,
+    hasUsageAccess: Boolean,
     cpuFrequencyReadable: Boolean,
     logicalCores: Int,
     theme: ColorThemeDefinition,
@@ -715,8 +727,8 @@ private fun DashboardContent(
     onPurgeStandby: () -> Unit,
     onScanDiskCache: () -> Unit,
     onCleanDiskCache: () -> Unit,
-    onTrimSingleProcess: (ProcessMemoryItem) -> Unit,
-    onOpenAppSettings: (ProcessMemoryItem) -> Unit,
+    onTrimSingleProcess: (RecentAppItem) -> Unit,
+    onOpenAppSettings: (RecentAppItem) -> Unit,
     onRefreshProcesses: () -> Unit,
     onClearLog: () -> Unit
 ) {
@@ -1210,7 +1222,7 @@ private fun DashboardContent(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "APPS ACTIVAS CON MAYOR USO DE RAM",
+                        text = "APPS USADAS RECIENTEMENTE (${SystemMonitorService.RECENT_WINDOW_HOURS} h)",
                         color = theme.textSecondary,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
@@ -1250,7 +1262,12 @@ private fun DashboardContent(
 
             if (topProcesses.isEmpty()) {
                 Text(
-                    text = "No se detectaron aplicaciones secundarias pesadas en ejecución.",
+                    text = if (hasUsageAccess) {
+                        "No se usaron otras apps en las últimas ${SystemMonitorService.RECENT_WINDOW_HOURS} h."
+                    } else {
+                        "Concede 'Acceso a Uso' (botón de arriba a la derecha) para ver las apps usadas " +
+                            "recientemente. Android no permite ver cuánta RAM usa cada app."
+                    },
                     color = theme.textMuted,
                     fontSize = 12.sp,
                     modifier = Modifier.padding(vertical = 8.dp)
@@ -1293,7 +1310,7 @@ private fun DashboardContent(
                                 Spacer(modifier = Modifier.width(10.dp))
 
                                 Text(
-                                    text = proc.formattedRam,
+                                    text = formatLastUsed(proc.lastUsedMs),
                                     color = theme.accentPrimary,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Bold
