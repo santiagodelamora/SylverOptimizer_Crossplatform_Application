@@ -28,7 +28,7 @@ public sealed record ProcessMemoryItem(
     double WorkingSetMb,
     string FormattedRam);
 
-public sealed class SystemMonitorService
+public sealed class SystemMonitorService : ISystemMonitor
 {
     private ulong _prevIdleTime;
     private ulong _prevKernelTime;
@@ -145,16 +145,29 @@ public sealed class SystemMonitorService
         _prevKernelTime = kernelNow;
         _prevUserTime = userNow;
 
+        double? percent = CalculateCpuUsagePercent(idleDelta, kernelDelta, userDelta);
+        if (percent is double value)
+        {
+            _lastCpuPercent = value;
+        }
+
+        return _lastCpuPercent;
+    }
+
+    /// <summary>
+    /// Porcentaje de uso de CPU entre dos lecturas de GetSystemTimes, o null si no pasó tiempo.
+    /// </summary>
+    internal static double? CalculateCpuUsagePercent(ulong idleDelta, ulong kernelDelta, ulong userDelta)
+    {
         // En GetSystemTimes, kernelTime incluye el tiempo Idle.
         ulong totalSystem = kernelDelta + userDelta;
         if (totalSystem == 0)
         {
-            return _lastCpuPercent;
+            return null;
         }
 
         ulong activeTime = totalSystem > idleDelta ? totalSystem - idleDelta : 0;
-        _lastCpuPercent = (double)activeTime * 100.0 / totalSystem;
-        return _lastCpuPercent;
+        return (double)activeTime * 100.0 / totalSystem;
     }
 
     public List<ProcessMemoryItem> GetTopRamProcesses(int count = 12)

@@ -5,13 +5,47 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Versión a compilar (X.Y.Z); debe coincidir con el archivo VERSION'
+        required: true
 
 permissions:
   contents: write
 
 jobs:
+  version:
+    name: Resolve Version / Resolver versión
+    runs-on: ubuntu-latest
+    outputs:
+      number: ${{ steps.resolve.outputs.number }}
+
+    steps:
+      - name: Checkout repository / Descargar código
+        uses: actions/checkout@v4
+
+      - name: Resolve and Validate Version / Resolver y validar versión
+        id: resolve
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          # La versión sale del tag (vX.Y.Z) o del input manual, y debe coincidir con el archivo VERSION
+          RAW="${INPUT_VERSION:-$GITHUB_REF_NAME}"
+          NUMBER="${RAW#v}"
+          if ! [[ "$NUMBER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Versión inválida '$RAW': se espera vX.Y.Z"
+            exit 1
+          fi
+          FILE_VERSION="$(tr -d '[:space:]' < VERSION)"
+          if [ "$NUMBER" != "$FILE_VERSION" ]; then
+            echo "::error::La versión $NUMBER no coincide con el archivo VERSION ($FILE_VERSION). Actualiza VERSION antes de crear el tag."
+            exit 1
+          fi
+          echo "number=$NUMBER" >> "$GITHUB_OUTPUT"
+
   release-windows:
     name: Build Windows Installer (.exe)
+    needs: version
     runs-on: windows-latest
 
     steps:
@@ -26,7 +60,7 @@ jobs:
       - name: Publish Single-File Win-x64 / Publicar ejecutable autocontenido
         working-directory: windows
         run: |
-          dotnet publish SylverOptimizer.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -o publish
+          dotnet publish SylverOptimizer.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:Version=${{ needs.version.outputs.number }} -o publish
 
       - name: Compile Installer with Inno Setup 6 / Compilar instalador .exe
         working-directory: windows
@@ -36,7 +70,10 @@ jobs:
           if (-not (Test-Path $iscc)) {
             choco install innosetup --yes --no-progress
           }
-          & $iscc "Installer\SylverOptimizer.iss"
+          & $iscc "/DMyAppVersion=${{ needs.version.outputs.number }}" "Installer\SylverOptimizer.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Copia con nombre fijo: los enlaces releases/latest/download/ del README no cambian entre versiones
+          Copy-Item "Installer\Output\SylverOptimizer_Setup_v${{ needs.version.outputs.number }}.exe" "Installer\Output\SylverOptimizer_Setup.exe"
 
       - name: Upload Windows Installer Artifact / Subir instalador de Windows
         uses: actions/upload-artifact@v4
@@ -46,6 +83,7 @@ jobs:
 
   release-android:
     name: Build Android App (.apk)
+    needs: version
     runs-on: ubuntu-latest
 
     steps:
@@ -58,19 +96,33 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup Gradle 8.10.2 / Configurar Gradle
+      - name: Setup Gradle / Configurar Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.10.2'
+          # La versión la fija el Gradle wrapper del repositorio; se valida que su jar sea el oficial
+          validate-wrappers: true
 
-      - name: Prepare Release Keystore (Optional) / Preparar firma opcional
+      - name: Prepare Release Keystore (Required) / Preparar firma obligatoria
         env:
-          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_B64" ]; then
-            echo "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/release-keystore.jks"
-            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release-keystore.jks" >> "$GITHUB_ENV"
+          # Un APK firmado con otra llave no se puede instalar encima de las versiones publicadas:
+          # sin el keystore de producción el release falla en vez de firmarse con una debug key
+          missing=""
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              missing="$missing $name"
+            fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Faltan secrets de firma de Android:$missing"
+            exit 1
           fi
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release-keystore.jks"
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release-keystore.jks" >> "$GITHUB_ENV"
 
       - name: Build Release APK / Compilar APK en modo Release
         working-directory: android
@@ -79,18 +131,28 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          VERSION_TAG="${GITHUB_REF_NAME:-v1.1.0}"
-          if [[ "$VERSION_TAG" != v* ]]; then
-            VERSION_TAG="v1.1.0"
+          VERSION="${{ needs.version.outputs.number }}"
+          ./gradlew assembleRelease -PappVersionName="$VERSION"
+          cp app/build/outputs/apk/release/app-release.apk "app/build/outputs/apk/release/SylverOptimizer_Android_v${VERSION}.apk"
+          # Copia con nombre fijo: los enlaces releases/latest/download/ del README no cambian entre versiones
+          cp app/build/outputs/apk/release/app-release.apk "app/build/outputs/apk/release/SylverOptimizer_Android.apk"
+
+      - name: Verify APK Signature / Verificar firma del APK
+        working-directory: android
+        run: |
+          APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)apksigner"
+          CERTS="$("$APKSIGNER" verify --print-certs app/build/outputs/apk/release/app-release.apk)"
+          echo "$CERTS"
+          if echo "$CERTS" | grep -q "CN=Android Debug"; then
+            echo "::error::El APK de release está firmado con una debug key."
+            exit 1
           fi
-          gradle assembleRelease
-          cp app/build/outputs/apk/release/app-release.apk "app/build/outputs/apk/release/SylverOptimizer_Android_${VERSION_TAG}.apk"
 
       - name: Upload Android APK Artifact / Subir APK de Android
         uses: actions/upload-artifact@v4
         with:
           name: SylverOptimizer-Android-APK
-          path: android/app/build/outputs/apk/release/SylverOptimizer_Android_*.apk
+          path: android/app/build/outputs/apk/release/SylverOptimizer_Android*.apk
 
   publish-release:
     name: Publish GitHub Release (.exe & .apk)

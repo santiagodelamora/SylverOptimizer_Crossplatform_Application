@@ -424,7 +424,7 @@
                                     x:Name="PurgeStandbyButton"
                                     Style="{StaticResource SecondaryActionButton}"
                                     Click="PurgeStandbyButton_Click"
-                                    ToolTip="Vacía la lista de espera (Standby List) del kernel de Windows 11 mediante NtSetSystemInformation."
+                                    ToolTip="Vacía la lista de espera (Standby List) del kernel mediante NtSetSystemInformation. Es la caché de disco de Windows: vaciarla obliga a releer datos del disco y suele hacer más lentas las apps."
                                     Content="⚡ Purgar Caché RAM (Standby)"/>
                         </Grid>
                     </Grid>
@@ -583,7 +583,7 @@
                             </Border>
                             <Border Background="{DynamicResource SubCardBgBrush}" BorderBrush="{DynamicResource SubCardBorderBrush}" BorderThickness="1" CornerRadius="7" Padding="9,6" Margin="6,0,0,0">
                                 <StackPanel>
-                                    <TextBlock Text="Caché Temp/Pref." FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}"/>
+                                    <TextBlock Text="Caché Temporal" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}"/>
                                     <TextBlock x:Name="DiskCacheSizeText" Text="Calculando..." FontSize="13.5" FontWeight="Bold" Foreground="#FFB300"/>
                                 </StackPanel>
                             </Border>
@@ -601,15 +601,15 @@
                                     x:Name="ScanDiskCacheButton"
                                     Style="{StaticResource SecondaryActionButton}"
                                     Click="ScanDiskCacheButton_Click"
-                                    ToolTip="Analiza cuánto espacio ocupan los archivos temporales (%TEMP%, Windows\Temp, Prefetch y Thumbcache)."
+                                    ToolTip="Analiza cuánto espacio ocupan los archivos temporales con más de 7 días (%TEMP%, Windows\Temp y caché de miniaturas)."
                                     Content="🔍 Analizar Caché"/>
 
                             <Button Grid.Column="2"
                                     x:Name="CleanDiskCacheButton"
                                     Style="{StaticResource CyanActionButton}"
                                     Click="CleanDiskCacheButton_Click"
-                                    ToolTip="Elimina archivos temporales huérfanos (%TEMP%, Windows\Temp, Prefetch) y vacía la caché DNS."
-                                    Content="🗑️ Limpiar Caché Temporal + Prefetch + DNS"/>
+                                    ToolTip="Elimina archivos temporales con más de 7 días (%TEMP%, Windows\Temp y caché de miniaturas) y, si está activado, vacía la caché DNS."
+                                    Content="🗑️ Limpiar Caché Temporal + DNS"/>
                         </Grid>
                     </Grid>
                 </Border>
@@ -984,7 +984,7 @@
                                               Checked="SettingsAutoOptimizeCheckBox_Changed"
                                               Unchecked="SettingsAutoOptimizeCheckBox_Changed"
                                               Content="Liberar RAM automáticamente cuando supere el umbral"/>
-                                    <TextBlock Text="Recorta los Working Sets inactivos en segundo plano (con enfriamiento de 60s) para evitar saturación de memoria."
+                                    <TextBlock Text="Recorta los Working Sets cuando la RAM supera el umbral. Tras un recorte espera a que la RAM baje 5 puntos por debajo del umbral, y si el recorte no la baja de forma duradera alarga la espera entre recortes (de 60 s hasta 30 min)."
                                                FontSize="11.5"
                                                Foreground="{DynamicResource TextSecondaryBrush}"
                                                TextWrapping="Wrap"
@@ -1039,7 +1039,7 @@
                                               Checked="CleaningOptionsCheckBox_Changed"
                                               Unchecked="CleaningOptionsCheckBox_Changed"
                                               Content="Purgar Standby List al usar 'Optimizar Todo (1-Clic)'"/>
-                                    <TextBlock Text="Vacía también la caché en espera del kernel cuando la app se ejecuta con permisos de Administrador."
+                                    <TextBlock Text="Solo con permisos de Administrador. No recomendado: la Standby List es la caché de disco de Windows y ya cuenta como memoria disponible. Vaciarla obliga a las apps a releer sus datos del disco, lo que suele hacerlas más lentas."
                                                FontSize="11.5"
                                                Foreground="{DynamicResource TextSecondaryBrush}"
                                                TextWrapping="Wrap"
@@ -1077,7 +1077,7 @@
                                               Checked="CleaningOptionsCheckBox_Changed"
                                               Unchecked="CleaningOptionsCheckBox_Changed"
                                               Content="Vaciar caché DNS (ipconfig /flushdns) al limpiar caché"/>
-                                    <TextBlock Text="Refresca la resolución de nombres de red junto con la limpieza de archivos temporales (%TEMP% y Prefetch)."
+                                    <TextBlock Text="Refresca la resolución de nombres de red junto con la limpieza de archivos temporales (%TEMP% y Windows\Temp)."
                                                FontSize="11.5"
                                                Foreground="{DynamicResource TextSecondaryBrush}"
                                                TextWrapping="Wrap"

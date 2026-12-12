@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
-using System.Collections.ObjectModel;
-using System.Threading.Tasks;
+using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -9,28 +8,21 @@ using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using SylverOptimizer.Services;
+using SylverOptimizer.ViewModels;
 
 namespace SylverOptimizer;
 
+/// <summary>
+/// Ventana principal. Solo muestra el estado de <see cref="DashboardViewModel"/>, le pasa las acciones
+/// del usuario y aplica los temas de color; la lógica vive en el ViewModel.
+/// </summary>
 public partial class MainWindow : Window
 {
-    private const int HistoryMaxPoints = 60;
-
-    private readonly SystemMonitorService _monitorService;
-    private readonly OptimizerService _optimizerService;
+    private readonly DashboardViewModel _viewModel;
     private readonly AppSettingsService _settingsService;
     private readonly DispatcherTimer _telemetryTimer;
 
-    private readonly List<double> _ramHistory = new(HistoryMaxPoints);
-    private readonly List<double> _cpuHistory = new(HistoryMaxPoints);
-    private readonly ObservableCollection<string> _activityLog = new();
-
-    private double _sessionFreedRamMb;
-    private double _sessionCleanedCacheMb;
-    private int _tickCount;
-    private bool _isBusyOptimizing;
     private bool _isSyncingSettingsUi;
-    private DateTime _lastAutoOptimizeUtc = DateTime.MinValue;
 
     private SolidColorBrush _currentAccentPrimaryBrush = new(Color.FromRgb(0x00, 0xE6, 0x76));
     private SolidColorBrush _currentAccentSecondaryBrush = new(Color.FromRgb(0x00, 0xB0, 0xFF));
@@ -43,18 +35,11 @@ public partial class MainWindow : Window
         EnsureWindowFitsWorkArea();
         SourceInitialized += (_, _) => EnsureWindowFitsWorkArea();
 
-        _monitorService = new SystemMonitorService();
-        _optimizerService = new OptimizerService();
         _settingsService = new AppSettingsService();
+        _viewModel = new DashboardViewModel(_settingsService, new SystemMonitorService(), new OptimizerService());
+        _viewModel.PropertyChanged += ViewModel_PropertyChanged;
 
-        ActivityLogListBox.ItemsSource = _activityLog;
-
-        // Inicializar historiales en 0 para los gráficos de 60s
-        for (int i = 0; i < HistoryMaxPoints; i++)
-        {
-            _ramHistory.Add(0);
-            _cpuHistory.Add(0);
-        }
+        ActivityLogListBox.ItemsSource = _viewModel.ActivityLog;
 
         _telemetryTimer = new DispatcherTimer
         {
@@ -70,34 +55,21 @@ public partial class MainWindow : Window
 
     private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
-        AddLog("Aplicación iniciada. Monitoreando RAM y CPU mediante Win32 API (GlobalMemoryStatusEx / GetSystemTimes).");
-
-        if (_optimizerService.IsRunningAsAdmin)
-        {
-            AddLog("Permisos de Administrador activos: Purga profunda de Standby List (NtSetSystemInformation) habilitada.");
-        }
-        else
-        {
-            AddLog("Modo Usuario estándar activo: Liberación de Working Sets habilitada. Puedes elevar a Administrador para purgar la Standby List del kernel.");
-        }
-
-        UpdateTelemetryUi();
-        await RefreshTopProcessesAsync();
+        await _viewModel.InitializeAsync();
         _telemetryTimer.Start();
 
         // Escaneo inicial rápido de caché en segundo plano
-        var scan = await _optimizerService.ScanSystemCacheAsync();
-        DiskCacheSizeText.Text = $"{scan.TotalSizeMb:N1} MB";
+        await _viewModel.RefreshCacheSizeAsync();
     }
 
     private void ConfigureHeaderAndPrivilegeState()
     {
-        CpuModelPopupText.Text = _monitorService.CpuModelName;
-        CpuDetailsPopupText.Text = $"{_monitorService.LogicalCores} Núcleos Lógicos • Arquitectura x64";
-        CpuInfoButton.ToolTip = $"Ver modelo de CPU: {_monitorService.CpuModelName}";
-        CpuCoresShortText.Text = $"{_monitorService.LogicalCores} Núcleos Lógicos";
+        CpuModelPopupText.Text = _viewModel.CpuModelName;
+        CpuDetailsPopupText.Text = $"{_viewModel.LogicalCores} Núcleos Lógicos • Arquitectura x64";
+        CpuInfoButton.ToolTip = $"Ver modelo de CPU: {_viewModel.CpuModelName}";
+        CpuCoresShortText.Text = $"{_viewModel.LogicalCores} Núcleos Lógicos";
 
-        if (_optimizerService.IsRunningAsAdmin)
+        if (_viewModel.IsRunningAsAdmin)
         {
             AdminElevateButton.Content = "⚡ Modo Administrador Activo";
             AdminElevateButton.IsEnabled = false;
@@ -106,7 +78,7 @@ public partial class MainWindow : Window
         else
         {
             AdminElevateButton.Content = "🛡️ Elevar a Administrador (Standby List)";
-            AdminElevateButton.ToolTip = "Reinicia la aplicación con permisos de Administrador para desbloquear el vaciado de la Standby List del kernel y Prefetch.";
+            AdminElevateButton.ToolTip = "Reinicia la aplicación con permisos de Administrador para desbloquear el vaciado de la Standby List del kernel y la limpieza de C:\\Windows\\Temp.";
         }
     }
 
@@ -162,6 +134,59 @@ public partial class MainWindow : Window
                 Left = Math.Max(workArea.Left, workArea.Right - Width);
             }
         }
+    }
+
+    // =========================================================================
+    // ESTADO DEL VIEWMODEL EN PANTALLA
+    // =========================================================================
+
+    private void ViewModel_PropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        switch (e.PropertyName)
+        {
+            case nameof(DashboardViewModel.Snapshot):
+                RenderTelemetry();
+                break;
+            case nameof(DashboardViewModel.TopProcesses):
+                TopProcessesListBox.ItemsSource = _viewModel.TopProcesses;
+                break;
+            case nameof(DashboardViewModel.SessionFreedRamMb):
+                SessionRamFreedText.Text = DashboardViewModel.FormatSize(_viewModel.SessionFreedRamMb);
+                break;
+            case nameof(DashboardViewModel.SessionCleanedCacheMb):
+                SessionCacheCleanedText.Text = DashboardViewModel.FormatSize(_viewModel.SessionCleanedCacheMb);
+                break;
+            case nameof(DashboardViewModel.DiskCacheSizeText):
+                DiskCacheSizeText.Text = _viewModel.DiskCacheSizeText;
+                break;
+            case nameof(DashboardViewModel.LastActionBannerText):
+                LastActionBannerText.Text = _viewModel.LastActionBannerText;
+                break;
+            case nameof(DashboardViewModel.IsBusy):
+                SetButtonsEnabled(!_viewModel.IsBusy);
+                break;
+        }
+    }
+
+    private void SetButtonsEnabled(bool enabled)
+    {
+        OneClickOptimizeButton.IsEnabled = enabled;
+        ReleaseRamButton.IsEnabled = enabled;
+        PurgeStandbyButton.IsEnabled = enabled;
+        ScanDiskCacheButton.IsEnabled = enabled;
+        CleanDiskCacheButton.IsEnabled = enabled;
+        RefreshProcessesButton.IsEnabled = enabled;
+
+        // Incluye los botones "Liberar" de cada fila de la lista de procesos
+        TopProcessesListBox.IsEnabled = enabled;
+    }
+
+    /// <summary>
+    /// Muestra en el banner y el registro un error no controlado (lo llama App) sin cerrar la app.
+    /// </summary>
+    public void ReportUnexpectedError(Exception exception)
+    {
+        _viewModel.ReportUnexpectedError(exception.Message);
     }
 
     // =========================================================================
@@ -280,17 +305,15 @@ public partial class MainWindow : Window
 
         SelectedThemeSummaryText.Text = $"Tema activo: {theme.Name}";
 
-        if (_optimizerService.IsRunningAsAdmin)
+        if (_viewModel.IsRunningAsAdmin)
         {
             AdminElevateButton.Foreground = _currentAccentPrimaryBrush;
         }
 
         RefreshThemeCards(theme.Id);
 
-        if (IsLoaded)
-        {
-            UpdateTelemetryUi();
-        }
+        // Repinta medidores y estado con los colores nuevos, sin tomar otra lectura
+        RenderTelemetry();
 
         if (saveChange)
         {
@@ -329,30 +352,16 @@ public partial class MainWindow : Window
 
     private void AutoOptimizeCheckBox_Changed(object sender, RoutedEventArgs e)
     {
-        if (_isSyncingSettingsUi)
-        {
-            return;
-        }
-
-        _isSyncingSettingsUi = true;
-        try
-        {
-            bool enabled = AutoOptimizeCheckBox.IsChecked == true;
-            SettingsAutoOptimizeCheckBox.IsChecked = enabled;
-            _settingsService.Current.AutoOptimizeEnabled = enabled;
-            _settingsService.SaveSettings();
-
-            AddLog(enabled
-                ? $"[Configuración] Auto-optimización de RAM activada (umbral >{_settingsService.Current.AutoOptimizeThresholdPercent}%)."
-                : "[Configuración] Auto-optimización de RAM desactivada.");
-        }
-        finally
-        {
-            _isSyncingSettingsUi = false;
-        }
+        OnAutoOptimizeToggled(AutoOptimizeCheckBox.IsChecked == true);
     }
 
     private void SettingsAutoOptimizeCheckBox_Changed(object sender, RoutedEventArgs e)
+    {
+        OnAutoOptimizeToggled(SettingsAutoOptimizeCheckBox.IsChecked == true);
+    }
+
+    /// <summary>Las dos casillas (panel y Configuración) muestran el mismo ajuste.</summary>
+    private void OnAutoOptimizeToggled(bool enabled)
     {
         if (_isSyncingSettingsUi)
         {
@@ -362,14 +371,9 @@ public partial class MainWindow : Window
         _isSyncingSettingsUi = true;
         try
         {
-            bool enabled = SettingsAutoOptimizeCheckBox.IsChecked == true;
             AutoOptimizeCheckBox.IsChecked = enabled;
-            _settingsService.Current.AutoOptimizeEnabled = enabled;
-            _settingsService.SaveSettings();
-
-            AddLog(enabled
-                ? $"[Configuración] Auto-optimización de RAM activada (umbral >{_settingsService.Current.AutoOptimizeThresholdPercent}%)."
-                : "[Configuración] Auto-optimización de RAM desactivada.");
+            SettingsAutoOptimizeCheckBox.IsChecked = enabled;
+            _viewModel.SetAutoOptimize(enabled);
         }
         finally
         {
@@ -387,10 +391,10 @@ public partial class MainWindow : Window
         int threshold = (int)Math.Round(e.NewValue);
         UpdateAutoThresholdLabels(threshold);
 
-        if (!_isSyncingSettingsUi && _settingsService != null)
+        // Se dispara también en InitializeComponent, antes de crear el ViewModel
+        if (!_isSyncingSettingsUi && _viewModel != null)
         {
-            _settingsService.Current.AutoOptimizeThresholdPercent = threshold;
-            _settingsService.SaveSettings();
+            _viewModel.SetAutoOptimizeThreshold(threshold);
         }
     }
 
@@ -409,7 +413,7 @@ public partial class MainWindow : Window
 
     private void CleaningOptionsCheckBox_Changed(object sender, RoutedEventArgs e)
     {
-        if (_isSyncingSettingsUi || _settingsService == null)
+        if (_isSyncingSettingsUi || _viewModel == null)
         {
             return;
         }
@@ -417,10 +421,7 @@ public partial class MainWindow : Window
         bool flushDns = FlushDnsOnCleanCheckBox.IsChecked == true;
         bool purgeStandby = PurgeStandbyOnOneClickCheckBox.IsChecked == true;
 
-        _settingsService.Current.FlushDnsOnClean = flushDns;
-        _settingsService.Current.PurgeStandbyOnOneClick = purgeStandby;
-        _settingsService.SaveSettings();
-
+        _viewModel.SetCleaningOptions(flushDns, purgeStandby);
         UpdateCleanDiskButtonLabel(flushDns);
     }
 
@@ -429,8 +430,8 @@ public partial class MainWindow : Window
         if (CleanDiskCacheButton != null)
         {
             CleanDiskCacheButton.Content = flushDns
-                ? "🗑️ Limpiar Caché Temporal + Prefetch + DNS"
-                : "🗑️ Limpiar Caché Temporal + Prefetch";
+                ? "🗑️ Limpiar Caché Temporal + DNS"
+                : "🗑️ Limpiar Caché Temporal";
         }
     }
 
@@ -438,13 +439,9 @@ public partial class MainWindow : Window
     {
         if (sender is Button { Tag: string tagStr } && int.TryParse(tagStr, out int intervalMs))
         {
-            _settingsService.Current.TelemetryIntervalMs = intervalMs;
-            _settingsService.SaveSettings();
-
+            _viewModel.SetTelemetryInterval(intervalMs);
             _telemetryTimer.Interval = TimeSpan.FromMilliseconds(intervalMs);
             UpdateTelemetryIntervalButtons(intervalMs);
-
-            AddLog($"[Configuración] Intervalo de actualización del monitor ajustado a {intervalMs / 1000.0:N1}s.");
         }
     }
 
@@ -460,9 +457,8 @@ public partial class MainWindow : Window
 
     private void ResetSettingsButton_Click(object sender, RoutedEventArgs e)
     {
-        _settingsService.ResetToDefaults();
+        _viewModel.ResetDefaults();
         LoadAndApplySettingsToUi(saveTheme: true);
-        AddLog("[Configuración] Se han restaurado los ajustes predeterminados.");
     }
 
     // =========================================================================
@@ -471,32 +467,16 @@ public partial class MainWindow : Window
 
     private async void TelemetryTimer_Tick(object? sender, EventArgs e)
     {
-        _tickCount++;
-        var snapshot = UpdateTelemetryUi();
-
-        // Actualizar lista de procesos cada 4 ciclos
-        if (_tickCount % 4 == 0 && !_isBusyOptimizing)
-        {
-            await RefreshTopProcessesAsync();
-        }
-
-        int threshold = _settingsService.Current.AutoOptimizeThresholdPercent;
-
-        // Auto-optimización inteligente si supera el umbral configurado y tiene cooldown de 60s
-        if (AutoOptimizeCheckBox.IsChecked == true &&
-            !_isBusyOptimizing &&
-            snapshot.RamUsagePercent >= threshold &&
-            (DateTime.UtcNow - _lastAutoOptimizeUtc).TotalSeconds >= 60)
-        {
-            _lastAutoOptimizeUtc = DateTime.UtcNow;
-            AddLog($"[Auto-Optimización] Uso de RAM alto ({snapshot.RamUsagePercent:N1}% >= {threshold}%). Liberando Working Sets inactivos...");
-            await ExecuteReleaseRamAsync();
-        }
+        await _viewModel.TickAsync();
     }
 
-    private SystemMetricsSnapshot UpdateTelemetryUi()
+    /// <summary>Muestra la última lectura del ViewModel (no hace nada antes de la primera).</summary>
+    private void RenderTelemetry()
     {
-        var snap = _monitorService.GetMetricsSnapshot();
+        if (_viewModel?.Snapshot is not { } snap)
+        {
+            return;
+        }
 
         // Actualizar etiquetas de RAM
         RamTotalHeaderLabel.Text = $"{snap.TotalRamGb:N1} GB Totales";
@@ -514,70 +494,30 @@ public partial class MainWindow : Window
         CpuHandlesText.Text = snap.HandleCount.ToString("N0");
 
         // Actualizar colores y medidores circulares según el tema activo
-        var ramBrush = GetLoadBrush(snap.RamUsagePercent, isCpu: false);
-        var cpuBrush = GetLoadBrush(snap.CpuUsagePercent, isCpu: true);
-
-        RamGaugeArc.Stroke = ramBrush;
-        CpuGaugeArc.Stroke = cpuBrush;
+        RamGaugeArc.Stroke = GetLoadBrush(DashboardViewModel.GetLoadLevel(snap.RamUsagePercent), _currentAccentPrimaryBrush);
+        CpuGaugeArc.Stroke = GetLoadBrush(DashboardViewModel.GetLoadLevel(snap.CpuUsagePercent), _currentAccentSecondaryBrush);
 
         UpdateCircularArc(RamGaugeArc, snap.RamUsagePercent, 126, 126, 58);
         UpdateCircularArc(CpuGaugeArc, snap.CpuUsagePercent, 126, 126, 58);
 
         // Actualizar estado global de salud
-        UpdateSystemHealthIndicator(snap.RamUsagePercent, snap.CpuUsagePercent);
+        var (healthLevel, healthTitle) = DashboardViewModel.DescribeHealth(snap.RamUsagePercent, snap.CpuUsagePercent);
+        HealthStatusDot.Fill = GetLoadBrush(healthLevel, _currentAccentPrimaryBrush);
+        HealthStatusTitle.Text = healthTitle;
 
-        // Actualizar historiales de 60 segundos
-        PushHistory(_ramHistory, snap.RamUsagePercent);
-        PushHistory(_cpuHistory, snap.CpuUsagePercent);
-
-        RenderChart(RamChartCanvas, RamLinePolyline, RamAreaPolygon, _ramHistory);
-        RenderChart(CpuChartCanvas, CpuLinePolyline, CpuAreaPolygon, _cpuHistory);
-
-        return snap;
+        // Gráficos de los últimos 60 segundos
+        RenderChart(RamChartCanvas, RamLinePolyline, RamAreaPolygon, _viewModel.RamHistory);
+        RenderChart(CpuChartCanvas, CpuLinePolyline, CpuAreaPolygon, _viewModel.CpuHistory);
     }
 
-    private SolidColorBrush GetLoadBrush(double percent, bool isCpu)
+    private static SolidColorBrush GetLoadBrush(LoadLevel level, SolidColorBrush normalBrush)
     {
-        if (percent >= 85.0)
+        return level switch
         {
-            return BrushCritical;
-        }
-
-        if (percent >= 68.0)
-        {
-            return BrushWarning;
-        }
-
-        return isCpu ? _currentAccentSecondaryBrush : _currentAccentPrimaryBrush;
-    }
-
-    private void UpdateSystemHealthIndicator(double ramPercent, double cpuPercent)
-    {
-        if (ramPercent >= 85.0 || cpuPercent >= 90.0)
-        {
-            HealthStatusDot.Fill = BrushCritical;
-            HealthStatusTitle.Text = $"Estado del Sistema: Carga Elevada (RAM {ramPercent:N0}% • CPU {cpuPercent:N0}%)";
-        }
-        else if (ramPercent >= 68.0 || cpuPercent >= 70.0)
-        {
-            HealthStatusDot.Fill = BrushWarning;
-            HealthStatusTitle.Text = $"Estado del Sistema: Carga Moderada (RAM {ramPercent:N0}% • CPU {cpuPercent:N0}%)";
-        }
-        else
-        {
-            HealthStatusDot.Fill = _currentAccentPrimaryBrush;
-            HealthStatusTitle.Text = $"Estado del Sistema: Rendimiento Óptimo (RAM {ramPercent:N0}% • CPU {cpuPercent:N0}%)";
-        }
-    }
-
-    private static void PushHistory(List<double> history, double value)
-    {
-        if (history.Count >= HistoryMaxPoints)
-        {
-            history.RemoveAt(0);
-        }
-
-        history.Add(Math.Clamp(value, 0.0, 100.0));
+            LoadLevel.High => BrushCritical,
+            LoadLevel.Moderate => BrushWarning,
+            _ => normalBrush
+        };
     }
 
     private static void UpdateCircularArc(Path pathElement, double percentage, double width, double height, double radius)
@@ -614,7 +554,7 @@ public partial class MainWindow : Window
         pathElement.Data = geometry;
     }
 
-    private static void RenderChart(Canvas canvas, Polyline line, Polygon area, List<double> values)
+    private static void RenderChart(Canvas canvas, Polyline line, Polygon area, IReadOnlyList<double> values)
     {
         double w = canvas.ActualWidth;
         double h = canvas.ActualHeight;
@@ -629,7 +569,7 @@ public partial class MainWindow : Window
             new Point(0, h)
         };
 
-        double stepX = w / (HistoryMaxPoints - 1);
+        double stepX = w / (DashboardViewModel.HistoryMaxPoints - 1);
 
         for (int i = 0; i < values.Count; i++)
         {
@@ -650,51 +590,12 @@ public partial class MainWindow : Window
 
     private void RamChartCanvas_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        RenderChart(RamChartCanvas, RamLinePolyline, RamAreaPolygon, _ramHistory);
+        RenderChart(RamChartCanvas, RamLinePolyline, RamAreaPolygon, _viewModel.RamHistory);
     }
 
     private void CpuChartCanvas_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        RenderChart(CpuChartCanvas, CpuLinePolyline, CpuAreaPolygon, _cpuHistory);
-    }
-
-    private async Task RefreshTopProcessesAsync()
-    {
-        var topProcesses = await Task.Run(() => _monitorService.GetTopRamProcesses(12));
-        TopProcessesListBox.ItemsSource = topProcesses;
-    }
-
-    private void SetButtonsEnabled(bool enabled)
-    {
-        _isBusyOptimizing = !enabled;
-        OneClickOptimizeButton.IsEnabled = enabled;
-        ReleaseRamButton.IsEnabled = enabled;
-        PurgeStandbyButton.IsEnabled = enabled;
-        ScanDiskCacheButton.IsEnabled = enabled;
-        CleanDiskCacheButton.IsEnabled = enabled;
-        RefreshProcessesButton.IsEnabled = enabled;
-    }
-
-    private void AddLog(string message)
-    {
-        string timestamped = $"[{DateTime.Now:HH:mm:ss}] {message}";
-        _activityLog.Insert(0, timestamped);
-
-        while (_activityLog.Count > 100)
-        {
-            _activityLog.RemoveAt(_activityLog.Count - 1);
-        }
-    }
-
-    private void UpdateSessionCountersUi()
-    {
-        SessionRamFreedText.Text = _sessionFreedRamMb >= 1024
-            ? $"{_sessionFreedRamMb / 1024.0:N2} GB"
-            : $"{_sessionFreedRamMb:N1} MB";
-
-        SessionCacheCleanedText.Text = _sessionCleanedCacheMb >= 1024
-            ? $"{_sessionCleanedCacheMb / 1024.0:N2} GB"
-            : $"{_sessionCleanedCacheMb:N1} MB";
+        RenderChart(CpuChartCanvas, CpuLinePolyline, CpuAreaPolygon, _viewModel.CpuHistory);
     }
 
     // =========================================================================
@@ -703,192 +604,61 @@ public partial class MainWindow : Window
 
     private async void OneClickOptimizeButton_Click(object sender, RoutedEventArgs e)
     {
-        SetButtonsEnabled(false);
         string originalText = OneClickOptimizeButton.Content?.ToString() ?? "🚀 OPTIMIZAR TODO (1-CLIC)";
         OneClickOptimizeButton.Content = "⏳ OPTIMIZANDO SISTEMA...";
-
         try
         {
-            AddLog("=== Iniciando Optimización Integral 1-Clic ===");
-
-            // 1. Liberar Working Sets de RAM
-            var ramResult = await _optimizerService.ReleaseRamWorkingSetsAsync();
-            _sessionFreedRamMb += ramResult.FreedRamMb;
-            AddLog(ramResult.SummaryMessage);
-
-            // 2. Purgar Standby List si es Administrador y está habilitado en Configuración
-            double standbyMb = 0;
-            if (_optimizerService.IsRunningAsAdmin && _settingsService.Current.PurgeStandbyOnOneClick)
-            {
-                var standbyResult = await _optimizerService.PurgeRamStandbyCacheAsync();
-                standbyMb = standbyResult.CachePurgedMb;
-                _sessionFreedRamMb += standbyResult.FreedRamMb;
-                AddLog(standbyResult.SummaryMessage);
-            }
-
-            // 3. Limpiar Caché Temporal, Prefetch y (opcionalmente) DNS
-            bool flushDns = _settingsService.Current.FlushDnsOnClean;
-            var diskResult = await _optimizerService.CleanSystemCacheAsync(flushDns);
-            _sessionCleanedCacheMb += diskResult.FreedDiskMb;
-            AddLog(diskResult.SummaryMessage);
-
-            UpdateSessionCountersUi();
-            UpdateTelemetryUi();
-            await RefreshTopProcessesAsync();
-
-            var postScan = await _optimizerService.ScanSystemCacheAsync();
-            DiskCacheSizeText.Text = $"{postScan.TotalSizeMb:N1} MB";
-
-            double totalRamGain = ramResult.FreedRamMb + standbyMb;
-            string dnsSuffix = diskResult.DnsFlushed ? " (+ DNS vaciada)" : "";
-            LastActionBannerText.Text =
-                $"✅ Optimización completada: {totalRamGain:N1} MB de RAM/Standby optimizados y {diskResult.FreedDiskMb:N1} MB de caché eliminados{dnsSuffix}.";
-
-            AddLog("=== Optimización Integral 1-Clic finalizada con éxito ===");
+            await _viewModel.OneClickOptimizeAsync();
         }
         finally
         {
             OneClickOptimizeButton.Content = originalText;
-            SetButtonsEnabled(true);
         }
     }
 
     private async void ReleaseRamButton_Click(object sender, RoutedEventArgs e)
     {
-        await ExecuteReleaseRamAsync();
-    }
-
-    private async Task ExecuteReleaseRamAsync()
-    {
-        SetButtonsEnabled(false);
-        try
-        {
-            var result = await _optimizerService.ReleaseRamWorkingSetsAsync();
-            _sessionFreedRamMb += result.FreedRamMb;
-            UpdateSessionCountersUi();
-
-            LastActionBannerText.Text = $"✅ {result.SummaryMessage}";
-            AddLog(result.SummaryMessage);
-
-            UpdateTelemetryUi();
-            await RefreshTopProcessesAsync();
-        }
-        finally
-        {
-            SetButtonsEnabled(true);
-        }
+        await _viewModel.ReleaseRamAsync();
     }
 
     private async void PurgeStandbyButton_Click(object sender, RoutedEventArgs e)
     {
-        SetButtonsEnabled(false);
-        try
-        {
-            var result = await _optimizerService.PurgeRamStandbyCacheAsync();
-            if (result.Success)
-            {
-                _sessionFreedRamMb += result.CachePurgedMb;
-                UpdateSessionCountersUi();
-                LastActionBannerText.Text = $"✅ {result.SummaryMessage}";
-            }
-            else
-            {
-                LastActionBannerText.Text = $"ℹ️ {result.SummaryMessage}";
-            }
-
-            AddLog(result.SummaryMessage);
-            UpdateTelemetryUi();
-        }
-        finally
-        {
-            SetButtonsEnabled(true);
-        }
+        await _viewModel.PurgeStandbyAsync();
     }
 
     private async void ScanDiskCacheButton_Click(object sender, RoutedEventArgs e)
     {
-        SetButtonsEnabled(false);
-        try
-        {
-            DiskCacheSizeText.Text = "Escaneando...";
-            var scan = await _optimizerService.ScanSystemCacheAsync();
-            DiskCacheSizeText.Text = $"{scan.TotalSizeMb:N1} MB";
-            LastActionBannerText.Text = $"🔍 {scan.DetailsMessage}";
-            AddLog(scan.DetailsMessage);
-        }
-        finally
-        {
-            SetButtonsEnabled(true);
-        }
+        await _viewModel.ScanCacheAsync();
     }
 
     private async void CleanDiskCacheButton_Click(object sender, RoutedEventArgs e)
     {
-        SetButtonsEnabled(false);
-        try
-        {
-            bool flushDns = _settingsService.Current.FlushDnsOnClean;
-            var clean = await _optimizerService.CleanSystemCacheAsync(flushDns);
-            _sessionCleanedCacheMb += clean.FreedDiskMb;
-            UpdateSessionCountersUi();
-
-            LastActionBannerText.Text = $"✅ {clean.SummaryMessage}";
-            AddLog(clean.SummaryMessage);
-
-            var scanAfter = await _optimizerService.ScanSystemCacheAsync();
-            DiskCacheSizeText.Text = $"{scanAfter.TotalSizeMb:N1} MB";
-        }
-        finally
-        {
-            SetButtonsEnabled(true);
-        }
+        await _viewModel.CleanCacheAsync();
     }
 
     private async void TrimSingleProcessButton_Click(object sender, RoutedEventArgs e)
     {
         if (sender is Button { Tag: ProcessMemoryItem item })
         {
-            var (success, freedMb, message) = _optimizerService.TrimSingleProcess(item.Pid, item.Name);
-            if (success && freedMb > 0)
-            {
-                _sessionFreedRamMb += freedMb;
-                UpdateSessionCountersUi();
-            }
-
-            LastActionBannerText.Text = success ? $"✅ {message}" : $"ℹ️ {message}";
-            AddLog(message);
-
-            UpdateTelemetryUi();
-            await RefreshTopProcessesAsync();
+            await _viewModel.TrimProcessAsync(item);
         }
     }
 
     private async void RefreshProcessesButton_Click(object sender, RoutedEventArgs e)
     {
-        await RefreshTopProcessesAsync();
-        AddLog("Lista de procesos con mayor uso de RAM actualizada.");
+        await _viewModel.RefreshProcessesAsync(requestedByUser: true);
     }
 
     private void ClearLogButton_Click(object sender, RoutedEventArgs e)
     {
-        _activityLog.Clear();
-        AddLog("Registro de eventos limpiado.");
+        _viewModel.ClearLog();
     }
 
     private void AdminElevateButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_optimizerService.IsRunningAsAdmin)
-        {
-            return;
-        }
-
-        if (_optimizerService.TryRestartAsAdministrator())
+        if (_viewModel.TryRestartAsAdministrator())
         {
             Application.Current.Shutdown();
-        }
-        else
-        {
-            AddLog("Elevación a Administrador cancelada por el usuario.");
         }
     }
 }

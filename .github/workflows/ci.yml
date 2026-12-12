@@ -32,6 +32,10 @@ jobs:
         working-directory: windows
         run: dotnet build SylverOptimizer.csproj --configuration Release --no-restore
 
+      - name: Run Unit Tests / Ejecutar tests unitarios
+        working-directory: windows
+        run: dotnet test SylverOptimizer.Tests/SylverOptimizer.Tests.csproj --configuration Release
+
   build-android:
     name: Build Android App (Kotlin / Jetpack Compose)
     runs-on: ubuntu-latest
@@ -46,12 +50,47 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup Gradle 8.10.2 / Configurar Gradle
+      - name: Setup Gradle / Configurar Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.10.2'
+          # La versión la fija el Gradle wrapper del repositorio; se valida que su jar sea el oficial
+          validate-wrappers: true
 
-      - name: Build Release APK / Compilar APK en modo Release
+      - name: Prepare Release Keystore (Optional) / Preparar firma opcional
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/release-keystore.jks"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release-keystore.jks" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run Unit Tests / Ejecutar tests unitarios
         working-directory: android
-        run: gradle assembleRelease
+        run: ./gradlew testDebugUnitTest
+
+      - name: Build APKs / Compilar APKs
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/preview"
+          if [ -n "$ANDROID_KEYSTORE_PATH" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && \
+             [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            ./gradlew assembleRelease
+            cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/preview/SylverOptimizer_Android_preview_${GITHUB_SHA::7}.apk"
+          else
+            # Sin keystore (por ejemplo, PRs desde forks) el release sale sin firmar: se compila igual para
+            # validarlo con R8, y el APK de prueba instalable es el de debug
+            ./gradlew assembleRelease assembleDebug
+            cp app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/preview/SylverOptimizer_Android_preview_debug_${GITHUB_SHA::7}.apk"
+          fi
+
+      - name: Upload Android Preview APK / Subir APK de prueba
+        uses: actions/upload-artifact@v4
+        with:
+          name: SylverOptimizer-Android-Preview-APK
+          path: ${{ runner.temp }}/preview/*.apk
 

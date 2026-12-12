@@ -49,6 +49,8 @@ android/.idea/
 *.aab
 *.ap_
 *.dex
+*.jks
+*.keystore
 
 # NuGet Packages
 *.nupkg
@@ -60,3 +62,6 @@ Thumbs.db
 ehthumbs.db
 Desktop.ini
 $RECYCLE.BIN/
+
+# Lista local de mejoras (no versionada) / Local improvements list (untracked)
+/MEJORAS.md

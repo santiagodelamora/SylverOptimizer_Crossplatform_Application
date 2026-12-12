@@ -1,6 +1,8 @@
 package com.sylveroptimizer.android.ui
 
 import android.content.Intent
+import android.net.Uri
+import android.os.storage.StorageManager
 import android.provider.Settings
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -15,11 +17,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -38,13 +42,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableDoubleStateOf
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,171 +60,112 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.repeatOnLifecycle
-import com.sylveroptimizer.android.services.AppSettingsService
 import com.sylveroptimizer.android.services.ColorThemeDefinition
-import com.sylveroptimizer.android.services.OptimizerService
-import com.sylveroptimizer.android.services.ProcessMemoryItem
+import com.sylveroptimizer.android.services.RecentAppItem
 import com.sylveroptimizer.android.services.SystemMetricsSnapshot
 import com.sylveroptimizer.android.services.SystemMonitorService
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
-private const val HISTORY_MAX_POINTS = 60
+/** Tiempo desde el último uso de una app: "ahora", "hace 5 min" o "hace 3 h". */
+private fun formatLastUsed(lastUsedMs: Long): String {
+    val minutes = ((System.currentTimeMillis() - lastUsedMs) / 60_000L).coerceAtLeast(0L)
+    return when {
+        minutes < 1L -> "ahora"
+        minutes < 60L -> "hace $minutes min"
+        else -> "hace ${minutes / 60L} h"
+    }
+}
+
+/** "N/D" si el sistema no informa la temperatura de la batería. */
+private fun formatBatteryTemperature(celsius: Double?): String {
+    return celsius?.let { String.format(Locale.US, "%.1f °C", it) } ?: "N/D"
+}
 
 @Composable
 fun SylverOptimizerScreen(
+    viewModel: SylverOptimizerViewModel,
     lifecycle: Lifecycle,
-    settingsService: AppSettingsService,
-    monitorService: SystemMonitorService,
-    optimizerService: OptimizerService,
     onThemeChanged: (ColorThemeDefinition) -> Unit
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
 
-    var currentSettings by remember { mutableStateOf(settingsService.current) }
-    var activeTheme by remember { mutableStateOf(settingsService.getThemeById(currentSettings.themeId)) }
+    // El estado y la lógica viven en el ViewModel; aquí solo se muestran
+    val canCloseOtherApps = viewModel.canCloseOtherApps
+    val currentSettings = viewModel.currentSettings
+    val activeTheme = viewModel.activeTheme
+    val snapshot = viewModel.snapshot
     var showSettingsView by remember { mutableStateOf(false) }
     var showCpuInfoDialog by remember { mutableStateOf(false) }
 
-    var snapshot by remember { mutableStateOf(monitorService.createInitialSnapshot()) }
-    val ramHistory = remember { mutableStateListOf<Double>().apply { repeat(HISTORY_MAX_POINTS) { add(0.0) } } }
-    val cpuHistory = remember { mutableStateListOf<Double>().apply { repeat(HISTORY_MAX_POINTS) { add(0.0) } } }
-    val activityLog = remember { mutableStateListOf<String>() }
-    val topProcesses = remember { mutableStateListOf<ProcessMemoryItem>() }
+    // Abrir pantallas del sistema necesita un Context de UI: se hace aquí y se registra en el log
 
-    var sessionFreedRamMb by remember { mutableDoubleStateOf(0.0) }
-    var sessionCleanedCacheMb by remember { mutableDoubleStateOf(0.0) }
-    var diskCacheSizeText by remember { mutableStateOf("Calculando...") }
-    var lastActionBannerText by remember {
-        mutableStateOf("Listo para liberar memoria RAM en 2º plano, purgar apps en espera y limpiar caché temporal de Android.")
-    }
-    var isBusyOptimizing by remember { mutableStateOf(false) }
-    var hasUsageAccess by remember { mutableStateOf(monitorService.hasUsageStatsPermission()) }
-    var tickCount by remember { mutableIntStateOf(0) }
-    var lastAutoOptimizeMs by remember { mutableLongStateOf(0L) }
-
-    fun addLog(message: String) {
-        val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-        activityLog.add(0, "[$time] $message")
-        while (activityLog.size > 100) {
-            activityLog.removeAt(activityLog.lastIndex)
+    // Gestor de almacenamiento del sistema: el único que puede liberar caché de otras apps
+    fun openStorageManager() {
+        val intents = listOf(
+            Intent(StorageManager.ACTION_MANAGE_STORAGE),
+            Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS)
+        )
+        for (intent in intents) {
+            try {
+                context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                viewModel.addLog("Abriendo el gestor de almacenamiento de Android.")
+                return
+            } catch (_: Exception) {
+                // Algunos fabricantes no implementan ACTION_MANAGE_STORAGE: se prueba la siguiente
+            }
         }
+        viewModel.addLog("No se pudo abrir el gestor de almacenamiento de Android.")
     }
 
-    fun formatSessionCounter(mb: Double): String {
-        return if (mb >= 1024.0) {
-            String.format(Locale.US, "%.2f GB", mb / 1024.0)
-        } else {
-            String.format(Locale.US, "%.1f MB", mb)
-        }
-    }
-
-    suspend fun refreshProcessesList() {
-        hasUsageAccess = monitorService.hasUsageStatsPermission()
-        val list = withContext(Dispatchers.IO) { monitorService.getTopRamProcesses(12) }
-        topProcesses.clear()
-        topProcesses.addAll(list)
-    }
-
-    suspend fun executeReleaseRam() {
-        if (isBusyOptimizing) return
-        isBusyOptimizing = true
+    // La lista se refresca en ON_RESUME: si el usuario fuerza la detención, la app sale de ella
+    fun openAppSettings(item: RecentAppItem) {
         try {
-            val result = optimizerService.releaseRamWorkingSetsAsync()
-            sessionFreedRamMb += result.freedRamMb
-            lastActionBannerText = "✅ ${result.summaryMessage}"
-            addLog(result.summaryMessage)
-            monitorService.invalidatePackageCache()
-            snapshot = monitorService.getMetricsSnapshotAsync()
-            refreshProcessesList()
-        } finally {
-            isBusyOptimizing = false
+            context.startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", item.packageName, null)
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+            viewModel.addLog("Abriendo Ajustes de '${item.appName}' para forzar su detención.")
+        } catch (_: Exception) {
+            viewModel.addLog("No se pudieron abrir los Ajustes de '${item.appName}'.")
         }
     }
 
-    // Actualizar permisos y lista al regresar desde Ajustes del sistema (ON_RESUME)
+    fun openUsageAccessSettings() {
+        try {
+            context.startActivity(
+                Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    // Actualizar permisos y lista al regresar a la aplicación (ON_RESUME)
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                val updatedAccess = monitorService.hasUsageStatsPermission()
-                if (updatedAccess != hasUsageAccess) {
-                    hasUsageAccess = updatedAccess
-                    addLog(
-                        if (updatedAccess) {
-                            "Permiso de Acceso a Uso concedido: Detección precisa de apps en 2º plano activada."
-                        } else {
-                            "Permiso de Acceso a Uso desactivado: Usando detección estándar."
-                        }
-                    )
-                    scope.launch { refreshProcessesList() }
-                }
+                viewModel.onResume()
             }
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
 
-    // Inicialización al arrancar la aplicación
-    LaunchedEffect(Unit) {
+    // Colores de las barras del sistema según el tema activo
+    LaunchedEffect(activeTheme) {
         onThemeChanged(activeTheme)
-        addLog("SylverOptimizer iniciado en Android. Monitoreando RAM (/proc/meminfo) y frecuencias de CPU.")
-        if (hasUsageAccess) {
-            addLog("Permiso de Acceso a Uso activo: Detección detallada de apps en 2º plano habilitada.")
-        } else {
-            addLog("Modo Estándar activo: Puedes conceder 'Acceso a Uso' arriba a la derecha para mayor precisión de procesos.")
-        }
-        refreshProcessesList()
-        val initialScan = optimizerService.scanSystemCacheAsync()
-        diskCacheSizeText = String.format(Locale.US, "%.2f MB", initialScan.totalSizeMb)
     }
 
-    // Bucle de telemetría en tiempo real (en Dispatchers.IO y pausado automáticamente en segundo plano)
-    LaunchedEffect(lifecycle, currentSettings.telemetryIntervalMs) {
+    // Bucle de telemetría en tiempo real, pausado automáticamente en segundo plano
+    LaunchedEffect(lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            while (isActive) {
-                val snap = monitorService.getMetricsSnapshotAsync()
-                snapshot = snap
-
-                if (ramHistory.size >= HISTORY_MAX_POINTS) ramHistory.removeAt(0)
-                ramHistory.add(snap.ramUsagePercent)
-
-                if (cpuHistory.size >= HISTORY_MAX_POINTS) cpuHistory.removeAt(0)
-                cpuHistory.add(snap.cpuUsagePercent)
-
-                tickCount++
-                if (tickCount % 4 == 0 && !isBusyOptimizing) {
-                    refreshProcessesList()
-                }
-
-                // Auto-optimización inteligente con enfriamiento de 60s
-                val nowMs = System.currentTimeMillis()
-                if (currentSettings.autoOptimizeEnabled &&
-                    !isBusyOptimizing &&
-                    snap.ramUsagePercent >= currentSettings.autoOptimizeThresholdPercent &&
-                    (nowMs - lastAutoOptimizeMs) >= 60_000L
-                ) {
-                    lastAutoOptimizeMs = nowMs
-                    addLog(
-                        String.format(
-                            Locale.US,
-                            "[Auto-Optimización] Uso de RAM alto (%.1f%% >= %d%%). Liberando procesos en 2º plano...",
-                            snap.ramUsagePercent,
-                            currentSettings.autoOptimizeThresholdPercent
-                        )
-                    )
-                    executeReleaseRam()
-                }
-
-                delay(currentSettings.telemetryIntervalMs.toLong())
-            }
+            viewModel.runTelemetry()
         }
     }
 
@@ -293,29 +234,20 @@ fun SylverOptimizerScreen(
 
                 // Botón de permiso de Acceso a Uso
                 OutlinedButton(
-                    onClick = {
-                        try {
-                            context.startActivity(
-                                Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
-                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                }
-                            )
-                        } catch (_: Exception) {
-                        }
-                    },
+                    onClick = { openUsageAccessSettings() },
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                     shape = RoundedCornerShape(8.dp),
                     border = BorderStroke(
                         1.dp,
-                        if (hasUsageAccess) activeTheme.accentPrimary else activeTheme.secondaryButtonBorder
+                        if (viewModel.hasUsageAccess) activeTheme.accentPrimary else activeTheme.secondaryButtonBorder
                     ),
                     colors = ButtonDefaults.outlinedButtonColors(
                         containerColor = activeTheme.secondaryButtonBg,
-                        contentColor = if (hasUsageAccess) activeTheme.accentPrimary else activeTheme.textPrimary
+                        contentColor = if (viewModel.hasUsageAccess) activeTheme.accentPrimary else activeTheme.textPrimary
                     )
                 ) {
                     Text(
-                        text = if (hasUsageAccess) "⚡ Uso Activo" else "🛡️ Acceso a Uso",
+                        text = if (viewModel.hasUsageAccess) "⚡ Uso Activo" else "🛡️ Acceso a Uso",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -372,45 +304,35 @@ fun SylverOptimizerScreen(
                     }
                 }
 
-                // Toggle rápido de Auto-liberar RAM
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(activeTheme.cardBg)
-                        .border(1.dp, activeTheme.cardBorder, RoundedCornerShape(8.dp))
-                        .clickable {
-                            val next = !currentSettings.autoOptimizeEnabled
-                            val updated = currentSettings.copy(autoOptimizeEnabled = next)
-                            settingsService.saveSettings(updated)
-                            currentSettings = settingsService.current
-                            addLog(
-                                if (next) {
-                                    "[Configuración] Auto-optimización de RAM activada (>${currentSettings.autoOptimizeThresholdPercent}%)."
-                                } else {
-                                    "[Configuración] Auto-optimización de RAM desactivada."
-                                }
-                            )
-                        }
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Checkbox(
-                        checked = currentSettings.autoOptimizeEnabled,
-                        onCheckedChange = null,
-                        colors = CheckboxDefaults.colors(
-                            checkedColor = activeTheme.accentPrimary,
-                            uncheckedColor = activeTheme.textSecondary,
-                            checkmarkColor = activeTheme.accentPrimaryButtonFg
-                        ),
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Auto-RAM (>${currentSettings.autoOptimizeThresholdPercent}%)",
-                        color = activeTheme.textPrimary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium
-                    )
+                // Toggle rápido de Auto-liberar RAM (solo donde Android permite cerrar otras apps)
+                if (canCloseOtherApps) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(activeTheme.cardBg)
+                            .border(1.dp, activeTheme.cardBorder, RoundedCornerShape(8.dp))
+                            .clickable { viewModel.toggleAutoOptimize() }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = currentSettings.autoOptimizeEnabled,
+                            onCheckedChange = null,
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = activeTheme.accentPrimary,
+                                uncheckedColor = activeTheme.textSecondary,
+                                checkmarkColor = activeTheme.accentPrimaryButtonFg
+                            ),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Auto-RAM (>${currentSettings.autoOptimizeThresholdPercent}%)",
+                            color = activeTheme.textPrimary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
                 }
             }
         }
@@ -421,170 +343,46 @@ fun SylverOptimizerScreen(
         if (!showSettingsView) {
             DashboardContent(
                 snapshot = snapshot,
-                ramHistory = ramHistory,
-                cpuHistory = cpuHistory,
-                topProcesses = topProcesses,
-                activityLog = activityLog,
-                sessionFreedRamText = formatSessionCounter(sessionFreedRamMb),
-                sessionCleanedCacheText = formatSessionCounter(sessionCleanedCacheMb),
-                diskCacheSizeText = diskCacheSizeText,
-                lastActionBannerText = lastActionBannerText,
-                deepCleanResiduals = currentSettings.deepCleanResiduals,
-                isBusyOptimizing = isBusyOptimizing,
-                logicalCores = monitorService.logicalCores,
+                ramHistory = viewModel.ramHistory,
+                cpuHistory = viewModel.cpuHistory,
+                topProcesses = viewModel.recentApps,
+                activityLog = viewModel.activityLog,
+                sessionFreedRamText = formatSessionCounter(viewModel.sessionFreedRamMb),
+                sessionCleanedCacheText = formatSessionCounter(viewModel.sessionCleanedCacheMb),
+                diskCacheSizeText = viewModel.diskCacheSizeText,
+                lastActionBannerText = viewModel.lastActionBannerText,
+                isBusyOptimizing = viewModel.isBusy,
+                canCloseOtherApps = canCloseOtherApps,
+                hasUsageAccess = viewModel.hasUsageAccess,
+                cpuFrequencyReadable = viewModel.cpuFrequencyReadable,
+                logicalCores = viewModel.logicalCores,
                 theme = activeTheme,
                 bannerGradient = bannerGradient,
                 onShowCpuInfo = { showCpuInfoDialog = true },
                 onOneClickOptimize = {
-                    if (isBusyOptimizing) return@DashboardContent
-                    scope.launch {
-                        isBusyOptimizing = true
-                        try {
-                            addLog("=== Iniciando Optimización Integral 1-Clic ===")
-
-                            val ramRes = optimizerService.releaseRamWorkingSetsAsync()
-                            sessionFreedRamMb += ramRes.freedRamMb
-                            addLog(ramRes.summaryMessage)
-
-                            var standbyMb = 0.0
-                            if (currentSettings.purgeCachedAppsOnOneClick) {
-                                val standbyRes = optimizerService.purgeRamStandbyCacheAsync()
-                                standbyMb = standbyRes.cachePurgedMb
-                                sessionFreedRamMb += standbyRes.freedRamMb
-                                addLog(standbyRes.summaryMessage)
-                            }
-
-                            val diskRes = optimizerService.cleanSystemCacheAsync(currentSettings.deepCleanResiduals)
-                            sessionCleanedCacheMb += diskRes.freedDiskMb
-                            addLog(diskRes.summaryMessage)
-
-                            monitorService.invalidatePackageCache()
-                            snapshot = monitorService.getMetricsSnapshotAsync()
-                            refreshProcessesList()
-
-                            val postScan = optimizerService.scanSystemCacheAsync()
-                            diskCacheSizeText = String.format(Locale.US, "%.2f MB", postScan.totalSizeMb)
-
-                            val totalRamGain = ramRes.freedRamMb + standbyMb
-                            lastActionBannerText = String.format(
-                                Locale.US,
-                                "✅ Optimización completada: %.1f MB de RAM optimizados y %.2f MB de caché eliminados.",
-                                totalRamGain,
-                                diskRes.freedDiskMb
-                            )
-                            addLog("=== Optimización Integral 1-Clic finalizada con éxito ===")
-                        } finally {
-                            isBusyOptimizing = false
-                        }
-                    }
+                    // En Android 14+ lo útil es el gestor de almacenamiento del sistema
+                    if (canCloseOtherApps) viewModel.oneClickOptimize() else openStorageManager()
                 },
-                onReleaseRam = {
-                    scope.launch { executeReleaseRam() }
-                },
-                onPurgeStandby = {
-                    if (isBusyOptimizing) return@DashboardContent
-                    scope.launch {
-                        isBusyOptimizing = true
-                        try {
-                            val res = optimizerService.purgeRamStandbyCacheAsync()
-                            sessionFreedRamMb += res.cachePurgedMb
-                            lastActionBannerText = "✅ ${res.summaryMessage}"
-                            addLog(res.summaryMessage)
-                            monitorService.invalidatePackageCache()
-                            snapshot = monitorService.getMetricsSnapshotAsync()
-                            refreshProcessesList()
-                        } finally {
-                            isBusyOptimizing = false
-                        }
-                    }
-                },
-                onScanDiskCache = {
-                    if (isBusyOptimizing) return@DashboardContent
-                    scope.launch {
-                        isBusyOptimizing = true
-                        try {
-                            diskCacheSizeText = "Escaneando..."
-                            val scan = optimizerService.scanSystemCacheAsync()
-                            diskCacheSizeText = String.format(Locale.US, "%.2f MB", scan.totalSizeMb)
-                            lastActionBannerText = "🔍 ${scan.detailsMessage}"
-                            addLog(scan.detailsMessage)
-                        } finally {
-                            isBusyOptimizing = false
-                        }
-                    }
-                },
-                onCleanDiskCache = {
-                    if (isBusyOptimizing) return@DashboardContent
-                    scope.launch {
-                        isBusyOptimizing = true
-                        try {
-                            val clean = optimizerService.cleanSystemCacheAsync(currentSettings.deepCleanResiduals)
-                            sessionCleanedCacheMb += clean.freedDiskMb
-                            lastActionBannerText = "✅ ${clean.summaryMessage}"
-                            addLog(clean.summaryMessage)
-
-                            val scanAfter = optimizerService.scanSystemCacheAsync()
-                            diskCacheSizeText = String.format(Locale.US, "%.2f MB", scanAfter.totalSizeMb)
-                        } finally {
-                            isBusyOptimizing = false
-                        }
-                    }
-                },
-                onTrimSingleProcess = { item ->
-                    scope.launch {
-                        val (ok, freedMb, msg) = withContext(Dispatchers.IO) {
-                            optimizerService.trimSingleProcess(item.packageName, item.appName, item.estimatedMb)
-                        }
-                        if (ok && freedMb > 0) {
-                            sessionFreedRamMb += freedMb
-                        }
-                        lastActionBannerText = if (ok) "✅ $msg" else "ℹ️ $msg"
-                        addLog(msg)
-                        monitorService.invalidatePackageCache()
-                        snapshot = monitorService.getMetricsSnapshotAsync()
-                        refreshProcessesList()
-                    }
-                },
-                onRefreshProcesses = {
-                    scope.launch {
-                        refreshProcessesList()
-                        addLog("Lista de aplicaciones en segundo plano actualizada.")
-                    }
-                },
-                onClearLog = {
-                    activityLog.clear()
-                    addLog("Registro de eventos limpiado.")
-                }
+                onReleaseRam = viewModel::releaseRam,
+                onPurgeStandby = viewModel::purgeCachedApps,
+                onScanDiskCache = viewModel::scanAppCache,
+                onCleanDiskCache = viewModel::cleanAppCache,
+                onOpenStorageManager = { openStorageManager() },
+                onTrimSingleProcess = viewModel::trimApp,
+                onOpenAppSettings = { item -> openAppSettings(item) },
+                onRefreshProcesses = viewModel::refreshRecentAppsFromUser,
+                onClearLog = viewModel::clearLog
             )
         } else {
             SettingsContent(
-                themes = settingsService.themes,
+                themes = viewModel.themes,
                 activeTheme = activeTheme,
                 currentSettings = currentSettings,
+                canCloseOtherApps = canCloseOtherApps,
                 bannerGradient = bannerGradient,
-                onSelectTheme = { themeId ->
-                    val newTheme = settingsService.getThemeById(themeId)
-                    activeTheme = newTheme
-                    val updated = currentSettings.copy(themeId = newTheme.id)
-                    settingsService.saveSettings(updated)
-                    currentSettings = settingsService.current
-                    onThemeChanged(newTheme)
-                },
-                onUpdateSettings = { updated, logMessage ->
-                    settingsService.saveSettings(updated)
-                    currentSettings = settingsService.current
-                    if (logMessage != null) {
-                        addLog(logMessage)
-                    }
-                },
-                onResetDefaults = {
-                    val defaults = settingsService.resetToDefaults()
-                    currentSettings = defaults
-                    val defTheme = settingsService.getThemeById(defaults.themeId)
-                    activeTheme = defTheme
-                    onThemeChanged(defTheme)
-                    addLog("[Configuración] Se han restaurado los ajustes predeterminados.")
-                },
+                onSelectTheme = viewModel::selectTheme,
+                onUpdateSettings = viewModel::updateSettings,
+                onResetDefaults = viewModel::resetDefaults,
                 onBackToDashboard = { showSettingsView = false }
             )
         }
@@ -606,25 +404,21 @@ fun SylverOptimizerScreen(
             text = {
                 Column {
                     Text(
-                        text = monitorService.cpuModelName,
+                        text = viewModel.cpuModelName,
                         color = activeTheme.textPrimary,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "${monitorService.logicalCores} Núcleos Lógicos • Arquitectura ${monitorService.deviceArchitecture}",
+                        text = "${viewModel.logicalCores} Núcleos Lógicos • Arquitectura ${viewModel.deviceArchitecture}",
                         color = activeTheme.accentSecondary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = String.format(
-                            Locale.US,
-                            "Temperatura de Batería/SoC: %.1f °C",
-                            snapshot.batteryTempCelsius
-                        ),
+                        text = "Temperatura de la batería: " + formatBatteryTemperature(snapshot.batteryTempCelsius),
                         color = activeTheme.textSecondary,
                         fontSize = 12.sp
                     )
@@ -648,14 +442,16 @@ private fun DashboardContent(
     snapshot: SystemMetricsSnapshot,
     ramHistory: List<Double>,
     cpuHistory: List<Double>,
-    topProcesses: List<ProcessMemoryItem>,
+    topProcesses: List<RecentAppItem>,
     activityLog: List<String>,
     sessionFreedRamText: String,
     sessionCleanedCacheText: String,
     diskCacheSizeText: String,
     lastActionBannerText: String,
-    deepCleanResiduals: Boolean,
     isBusyOptimizing: Boolean,
+    canCloseOtherApps: Boolean,
+    hasUsageAccess: Boolean,
+    cpuFrequencyReadable: Boolean,
     logicalCores: Int,
     theme: ColorThemeDefinition,
     bannerGradient: Brush,
@@ -665,33 +461,40 @@ private fun DashboardContent(
     onPurgeStandby: () -> Unit,
     onScanDiskCache: () -> Unit,
     onCleanDiskCache: () -> Unit,
-    onTrimSingleProcess: (ProcessMemoryItem) -> Unit,
+    onOpenStorageManager: () -> Unit,
+    onTrimSingleProcess: (RecentAppItem) -> Unit,
+    onOpenAppSettings: (RecentAppItem) -> Unit,
     onRefreshProcesses: () -> Unit,
     onClearLog: () -> Unit
 ) {
     val scrollState = rememberScrollState()
 
+    // "—" si una lectura falla en un dispositivo legible; "N/D" si el dispositivo no deja leer cpufreq
+    val cpuFrequencyText = snapshot.cpuFrequencyPercent?.let { String.format(Locale.US, "%.0f%%", it) }
+        ?: if (cpuFrequencyReadable) "—" else "N/D"
+
+    // El estado se basa solo en la RAM: una frecuencia alta no equivale a carga alta
     val (healthDotColor, healthTitle) = when {
-        snapshot.ramUsagePercent >= 85.0 || snapshot.cpuUsagePercent >= 90.0 ->
+        snapshot.ramUsagePercent >= 85.0 ->
             ColorCriticalRed to String.format(
                 Locale.US,
-                "Estado del Sistema: Carga Elevada (RAM %.0f%% • CPU %.0f%%)",
+                "Estado del Sistema: Carga Elevada (RAM %.0f%% • Frec. CPU %s)",
                 snapshot.ramUsagePercent,
-                snapshot.cpuUsagePercent
+                cpuFrequencyText
             )
-        snapshot.ramUsagePercent >= 68.0 || snapshot.cpuUsagePercent >= 70.0 ->
+        snapshot.ramUsagePercent >= 68.0 ->
             ColorWarningAmber to String.format(
                 Locale.US,
-                "Estado del Sistema: Carga Moderada (RAM %.0f%% • CPU %.0f%%)",
+                "Estado del Sistema: Carga Moderada (RAM %.0f%% • Frec. CPU %s)",
                 snapshot.ramUsagePercent,
-                snapshot.cpuUsagePercent
+                cpuFrequencyText
             )
         else ->
             theme.accentPrimary to String.format(
                 Locale.US,
-                "Estado del Sistema: Rendimiento Óptimo (RAM %.0f%% • CPU %.0f%%)",
+                "Estado del Sistema: Rendimiento Óptimo (RAM %.0f%% • Frec. CPU %s)",
                 snapshot.ramUsagePercent,
-                snapshot.cpuUsagePercent
+                cpuFrequencyText
             )
     }
 
@@ -800,7 +603,12 @@ private fun DashboardContent(
                 contentPadding = PaddingValues(vertical = 12.dp)
             ) {
                 Text(
-                    text = if (isBusyOptimizing) "⏳ OPTIMIZANDO SISTEMA..." else "🚀 OPTIMIZAR TODO (1-CLIC)",
+                    // En Android 14+ la acción útil es el gestor de almacenamiento del sistema
+                    text = when {
+                        !canCloseOtherApps -> "📦 LIBERAR ESPACIO (ANDROID)"
+                        isBusyOptimizing -> "⏳ OPTIMIZANDO SISTEMA..."
+                        else -> "🚀 OPTIMIZAR TODO (1-CLIC)"
+                    },
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.Bold
                 )
@@ -852,7 +660,7 @@ private fun DashboardContent(
                         snapshot.usedRamGb,
                         snapshot.totalRamGb
                     ),
-                    arcColor = resolveLoadColor(snapshot.ramUsagePercent, isCpu = false, theme = theme),
+                    arcColor = resolveLoadColor(snapshot.ramUsagePercent, theme = theme),
                     trackColor = theme.subCardBorder,
                     textPrimary = theme.textPrimary,
                     textSecondary = theme.textSecondary
@@ -915,49 +723,67 @@ private fun DashboardContent(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedButton(
-                    onClick = onReleaseRam,
-                    enabled = !isBusyOptimizing,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(7.dp),
-                    border = BorderStroke(1.dp, theme.accentSecondaryBorder),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = theme.accentSecondaryBg,
-                        contentColor = theme.accentSecondaryFg
-                    )
+            if (canCloseOtherApps) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(
-                        text = "🧹 Liberar RAM (2º Plano)",
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    OutlinedButton(
+                        onClick = onReleaseRam,
+                        enabled = !isBusyOptimizing,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(7.dp),
+                        border = BorderStroke(1.dp, theme.accentSecondaryBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = theme.accentSecondaryBg,
+                            contentColor = theme.accentSecondaryFg
+                        )
+                    ) {
+                        Text(
+                            text = "🧹 Liberar RAM (2º Plano)",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onPurgeStandby,
+                        enabled = !isBusyOptimizing,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(7.dp),
+                        border = BorderStroke(1.dp, theme.secondaryButtonBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = theme.secondaryButtonBg,
+                            contentColor = theme.textPrimary
+                        )
+                    ) {
+                        Text(
+                            text = "⚡ Purgar Caché RAM",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
 
-                OutlinedButton(
-                    onClick = onPurgeStandby,
-                    enabled = !isBusyOptimizing,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(7.dp),
-                    border = BorderStroke(1.dp, theme.secondaryButtonBorder),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = theme.secondaryButtonBg,
-                        contentColor = theme.textPrimary
-                    )
-                ) {
-                    Text(
-                        text = "⚡ Purgar Caché RAM",
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Cerrar apps en 2º plano las obliga a arrancar desde cero la próxima vez: " +
+                        "suele gastar más CPU y batería que dejar que Android las administre.",
+                    color = theme.textMuted,
+                    fontSize = 10.5.sp
+                )
+            } else {
+                Text(
+                    text = "Android 14 o superior no permite que una app cierre procesos de otras apps: " +
+                        "el sistema libera la RAM cuando la necesita. Para cerrar una app, usa 'Ajustes' " +
+                        "en la lista de apps.",
+                    color = theme.textMuted,
+                    fontSize = 11.sp
+                )
             }
         }
 
@@ -978,7 +804,7 @@ private fun DashboardContent(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "PROCESADOR (CPU / SoC) & CACHÉ DEL SISTEMA",
+                    text = "PROCESADOR (CPU / SoC) & CACHÉ DE LA APP",
                     color = theme.textSecondary,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
@@ -1009,11 +835,12 @@ private fun DashboardContent(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                // Frecuencia media respecto a la máxima, no uso de CPU: sin umbrales de alerta
                 CircularMetricGauge(
-                    percent = snapshot.cpuUsagePercent,
-                    primaryText = String.format(Locale.US, "%.0f%%", snapshot.cpuUsagePercent),
-                    secondaryText = "$logicalCores Núcleos",
-                    arcColor = resolveLoadColor(snapshot.cpuUsagePercent, isCpu = true, theme = theme),
+                    percent = snapshot.cpuFrequencyPercent ?: 0.0,
+                    primaryText = cpuFrequencyText,
+                    secondaryText = "de frec. máx.",
+                    arcColor = theme.accentSecondary,
                     trackColor = theme.subCardBorder,
                     textPrimary = theme.textPrimary,
                     textSecondary = theme.textSecondary
@@ -1022,14 +849,15 @@ private fun DashboardContent(
                 Spacer(modifier = Modifier.width(12.dp))
 
                 RealTimeAreaChart(
-                    title = "Historial CPU (60s)",
+                    title = "Frecuencia media CPU (60s)",
                     values = cpuHistory,
                     lineColor = theme.accentSecondary,
                     areaColor = theme.accentSecondary.copy(alpha = 0.18f),
                     subCardBg = theme.subCardBg,
                     subCardBorder = theme.subCardBorder,
                     textMuted = theme.textMuted,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f),
+                    unavailableText = if (cpuFrequencyReadable) null else "No disponible en este dispositivo"
                 )
             }
 
@@ -1040,28 +868,21 @@ private fun DashboardContent(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 MetricDetailTile(
-                    label = "Apps Activas",
-                    value = snapshot.activePackageCount.toString(),
-                    valueColor = theme.textPrimary,
-                    theme = theme,
-                    modifier = Modifier.weight(1f)
-                )
-                MetricDetailTile(
-                    label = "Hilos (Threads)",
-                    value = snapshot.threadCount.toString(),
+                    label = "Núcleos",
+                    value = logicalCores.toString(),
                     valueColor = theme.accentSecondary,
                     theme = theme,
                     modifier = Modifier.weight(1f)
                 )
                 MetricDetailTile(
                     label = "Temp. Batería",
-                    value = String.format(Locale.US, "%.1f °C", snapshot.batteryTempCelsius),
+                    value = formatBatteryTemperature(snapshot.batteryTempCelsius),
                     valueColor = theme.textPrimary,
                     theme = theme,
                     modifier = Modifier.weight(1f)
                 )
                 MetricDetailTile(
-                    label = "Caché Temp.",
+                    label = "Caché App",
                     value = diskCacheSizeText,
                     valueColor = ColorWarningAmber,
                     theme = theme,
@@ -1086,7 +907,7 @@ private fun DashboardContent(
                     )
                 ) {
                     Text(
-                        text = "🔍 Analizar Caché",
+                        text = "🔍 Analizar",
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -1104,15 +925,40 @@ private fun DashboardContent(
                     )
                 ) {
                     Text(
-                        text = if (deepCleanResiduals) {
-                            "🗑️ Limpiar Caché + Residuales"
-                        } else {
-                            "🗑️ Limpiar Caché Temporal"
-                        },
+                        text = "🗑️ Limpiar caché de la app",
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "Android no permite que una app borre la caché de otras apps. " +
+                    "Para liberar espacio en todo el teléfono, usa el gestor de almacenamiento de Android.",
+                color = theme.textMuted,
+                fontSize = 10.5.sp
+            )
+
+            // En Android 14+ el botón principal ya abre el gestor de almacenamiento
+            if (canCloseOtherApps) {
+                Spacer(modifier = Modifier.height(6.dp))
+                OutlinedButton(
+                    onClick = onOpenStorageManager,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(7.dp),
+                    border = BorderStroke(1.dp, theme.secondaryButtonBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = theme.secondaryButtonBg,
+                        contentColor = theme.textPrimary
+                    )
+                ) {
+                    Text(
+                        text = "📦 Liberar espacio (Ajustes de Android)",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold
                     )
                 }
             }
@@ -1136,13 +982,17 @@ private fun DashboardContent(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "APPS ACTIVAS CON MAYOR USO DE RAM",
+                        text = "APPS USADAS RECIENTEMENTE (${SystemMonitorService.RECENT_WINDOW_HOURS} h)",
                         color = theme.textSecondary,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Toca 'Liberar' para detener los procesos en 2º plano de una app individual",
+                        text = if (canCloseOtherApps) {
+                            "Toca 'Liberar' para pedir el cierre de los procesos en 2º plano de una app"
+                        } else {
+                            "Toca 'Ajustes' para abrir la app en los Ajustes del sistema y forzar su detención"
+                        },
                         color = theme.textMuted,
                         fontSize = 10.5.sp
                     )
@@ -1151,8 +1001,9 @@ private fun DashboardContent(
                 OutlinedButton(
                     onClick = onRefreshProcesses,
                     enabled = !isBusyOptimizing,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    shape = RoundedCornerShape(7.dp),
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    shape = RoundedCornerShape(8.dp),
                     border = BorderStroke(1.dp, theme.secondaryButtonBorder),
                     colors = ButtonDefaults.outlinedButtonColors(
                         containerColor = theme.secondaryButtonBg,
@@ -1161,76 +1012,98 @@ private fun DashboardContent(
                 ) {
                     Text(
                         text = "🔄 Actualizar",
-                        fontSize = 11.sp,
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
             if (topProcesses.isEmpty()) {
                 Text(
-                    text = "No se detectaron aplicaciones secundarias pesadas en ejecución.",
+                    text = if (hasUsageAccess) {
+                        "No se usaron otras apps en las últimas ${SystemMonitorService.RECENT_WINDOW_HOURS} h."
+                    } else {
+                        "Concede 'Acceso a Uso' (botón de arriba a la derecha) para ver las apps usadas " +
+                            "recientemente. Android no permite ver cuánta RAM usa cada app."
+                    },
                     color = theme.textMuted,
                     fontSize = 12.sp,
                     modifier = Modifier.padding(vertical = 8.dp)
                 )
             } else {
-                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     topProcesses.forEach { proc ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(theme.subCardBg)
-                                .border(1.dp, theme.subCardBorder, RoundedCornerShape(8.dp))
-                                .padding(horizontal = 10.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = proc.appName,
-                                    color = theme.textPrimary,
-                                    fontSize = 12.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = proc.packageName,
-                                    color = theme.textMuted,
-                                    fontSize = 10.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-
-                            Spacer(modifier = Modifier.width(8.dp))
-
-                            Text(
-                                text = proc.formattedRam,
-                                color = theme.accentPrimary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-
-                            Spacer(modifier = Modifier.width(10.dp))
-
-                            Box(
+                        key(proc.packageName) {
+                            Row(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(theme.secondaryButtonBg)
-                                    .border(1.dp, theme.secondaryButtonBorder, RoundedCornerShape(6.dp))
-                                    .clickable { onTrimSingleProcess(proc) }
-                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                                    .fillMaxWidth()
+                                    .heightIn(min = 68.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(theme.subCardBg)
+                                    .border(1.dp, theme.subCardBorder, RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Text(
+                                        text = proc.appName,
+                                        color = theme.textPrimary,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = proc.packageName,
+                                        color = theme.textMuted,
+                                        fontSize = 11.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+
+                                Spacer(modifier = Modifier.width(10.dp))
+
                                 Text(
-                                    text = "Liberar",
-                                    color = theme.textPrimary,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold
+                                    text = formatLastUsed(proc.lastUsedMs),
+                                    color = theme.accentPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold
                                 )
+
+                                Spacer(modifier = Modifier.width(12.dp))
+
+                                OutlinedButton(
+                                    onClick = {
+                                        if (canCloseOtherApps) {
+                                            onTrimSingleProcess(proc)
+                                        } else {
+                                            onOpenAppSettings(proc)
+                                        }
+                                    },
+                                    enabled = !isBusyOptimizing,
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .widthIn(min = 88.dp),
+                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, theme.secondaryButtonBorder),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = theme.secondaryButtonBg,
+                                        contentColor = theme.textPrimary
+                                    )
+                                ) {
+                                    Text(
+                                        text = if (canCloseOtherApps) "Liberar" else "Ajustes",
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
                             }
                         }
                     }
@@ -1309,6 +1182,7 @@ private fun SettingsContent(
     themes: List<ColorThemeDefinition>,
     activeTheme: ColorThemeDefinition,
     currentSettings: com.sylveroptimizer.android.services.AppSettingsData,
+    canCloseOtherApps: Boolean,
     bannerGradient: Brush,
     onSelectTheme: (String) -> Unit,
     onUpdateSettings: (com.sylveroptimizer.android.services.AppSettingsData, String?) -> Unit,
@@ -1444,165 +1318,170 @@ private fun SettingsContent(
             }
         }
 
-        // Automatización y Optimización de RAM
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(activeTheme.cardBg)
-                .border(1.dp, activeTheme.cardBorder, RoundedCornerShape(12.dp))
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Text(
-                text = "🧠 AUTOMATIZACIÓN Y OPTIMIZACIÓN DE RAM",
-                color = activeTheme.textSecondary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold
-            )
-
-            // Auto-optimizar RAM
+        // Automatización y Optimización de RAM (solo donde Android permite cerrar otras apps)
+        if (canCloseOtherApps) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(activeTheme.subCardBg)
-                    .border(1.dp, activeTheme.subCardBorder, RoundedCornerShape(8.dp))
-                    .clickable {
-                        val next = !currentSettings.autoOptimizeEnabled
-                        onUpdateSettings(
-                            currentSettings.copy(autoOptimizeEnabled = next),
-                            if (next) {
-                                "[Configuración] Auto-optimización de RAM activada (>${currentSettings.autoOptimizeThresholdPercent}%)."
-                            } else {
-                                "[Configuración] Auto-optimización de RAM desactivada."
-                            }
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(activeTheme.cardBg)
+                    .border(1.dp, activeTheme.cardBorder, RoundedCornerShape(12.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "🧠 AUTOMATIZACIÓN Y OPTIMIZACIÓN DE RAM",
+                    color = activeTheme.textSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
+
+                // Auto-optimizar RAM
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(activeTheme.subCardBg)
+                        .border(1.dp, activeTheme.subCardBorder, RoundedCornerShape(8.dp))
+                        .clickable {
+                            val next = !currentSettings.autoOptimizeEnabled
+                            onUpdateSettings(
+                                currentSettings.copy(autoOptimizeEnabled = next),
+                                if (next) {
+                                    "[Configuración] Auto-optimización de RAM activada (>${currentSettings.autoOptimizeThresholdPercent}%)."
+                                } else {
+                                    "[Configuración] Auto-optimización de RAM desactivada."
+                                }
+                            )
+                        }
+                        .padding(12.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(
+                            checked = currentSettings.autoOptimizeEnabled,
+                            onCheckedChange = null,
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = activeTheme.accentPrimary,
+                                uncheckedColor = activeTheme.textSecondary,
+                                checkmarkColor = activeTheme.accentPrimaryButtonFg
+                            ),
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Liberar RAM automáticamente cuando supere el umbral",
+                            color = activeTheme.textPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
-                    .padding(12.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(
-                        checked = currentSettings.autoOptimizeEnabled,
-                        onCheckedChange = null,
-                        colors = CheckboxDefaults.colors(
-                            checkedColor = activeTheme.accentPrimary,
-                            uncheckedColor = activeTheme.textSecondary,
-                            checkmarkColor = activeTheme.accentPrimaryButtonFg
-                        ),
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Liberar RAM automáticamente cuando supere el umbral",
-                        color = activeTheme.textPrimary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
+                        text = "Pide el cierre de procesos en segundo plano cuando la RAM supera el umbral. Tras cada " +
+                            "solicitud espera a que la RAM baje 5 puntos del umbral y, si no sirve, alarga la espera " +
+                            "(de 60 s hasta 30 min). Cerrar apps las obliga a arrancar desde cero, lo que suele gastar " +
+                            "más CPU y batería.",
+                        color = activeTheme.textSecondary,
+                        fontSize = 11.5.sp
                     )
                 }
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "Detiene procesos inactivos en segundo plano (con enfriamiento de 60s) para evitar saturación de memoria.",
-                    color = activeTheme.textSecondary,
-                    fontSize = 11.5.sp
-                )
-            }
 
-            // Slider de Umbral
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(activeTheme.subCardBg)
-                    .border(1.dp, activeTheme.subCardBorder, RoundedCornerShape(8.dp))
-                    .padding(12.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                // Slider de Umbral
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(activeTheme.subCardBg)
+                        .border(1.dp, activeTheme.subCardBorder, RoundedCornerShape(8.dp))
+                        .padding(12.dp)
                 ) {
-                    Text(
-                        text = "Umbral de disparo de uso de RAM:",
-                        color = activeTheme.textPrimary,
-                        fontSize = 12.5.sp
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Umbral de disparo de uso de RAM:",
+                            color = activeTheme.textPrimary,
+                            fontSize = 12.5.sp
+                        )
+                        Text(
+                            text = "${currentSettings.autoOptimizeThresholdPercent}%",
+                            color = activeTheme.accentPrimary,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    Slider(
+                        value = currentSettings.autoOptimizeThresholdPercent.toFloat(),
+                        onValueChange = { raw ->
+                            val stepped = ((raw / 5f).roundToInt() * 5).coerceIn(65, 95)
+                            if (stepped != currentSettings.autoOptimizeThresholdPercent) {
+                                onUpdateSettings(
+                                    currentSettings.copy(autoOptimizeThresholdPercent = stepped),
+                                    null
+                                )
+                            }
+                        },
+                        valueRange = 65f..95f,
+                        steps = 5,
+                        colors = SliderDefaults.colors(
+                            thumbColor = activeTheme.accentPrimary,
+                            activeTrackColor = activeTheme.accentPrimary,
+                            inactiveTrackColor = activeTheme.subCardBorder
+                        )
                     )
-                    Text(
-                        text = "${currentSettings.autoOptimizeThresholdPercent}%",
-                        color = activeTheme.accentPrimary,
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("65% (Agresivo)", color = activeTheme.textMuted, fontSize = 10.sp)
+                        Text("85% (Recomendado)", color = activeTheme.textMuted, fontSize = 10.sp)
+                        Text("95% (Conservador)", color = activeTheme.textMuted, fontSize = 10.sp)
+                    }
                 }
 
-                Slider(
-                    value = currentSettings.autoOptimizeThresholdPercent.toFloat(),
-                    onValueChange = { raw ->
-                        val stepped = ((raw / 5f).roundToInt() * 5).coerceIn(65, 95)
-                        if (stepped != currentSettings.autoOptimizeThresholdPercent) {
+                // Purgar apps en espera en 1-Clic
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(activeTheme.subCardBg)
+                        .border(1.dp, activeTheme.subCardBorder, RoundedCornerShape(8.dp))
+                        .clickable {
+                            val next = !currentSettings.purgeCachedAppsOnOneClick
                             onUpdateSettings(
-                                currentSettings.copy(autoOptimizeThresholdPercent = stepped),
+                                currentSettings.copy(purgeCachedAppsOnOneClick = next),
                                 null
                             )
                         }
-                    },
-                    valueRange = 65f..95f,
-                    steps = 5,
-                    colors = SliderDefaults.colors(
-                        thumbColor = activeTheme.accentPrimary,
-                        activeTrackColor = activeTheme.accentPrimary,
-                        inactiveTrackColor = activeTheme.subCardBorder
-                    )
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                        .padding(12.dp)
                 ) {
-                    Text("65% (Agresivo)", color = activeTheme.textMuted, fontSize = 10.sp)
-                    Text("85% (Recomendado)", color = activeTheme.textMuted, fontSize = 10.sp)
-                    Text("95% (Conservador)", color = activeTheme.textMuted, fontSize = 10.sp)
-                }
-            }
-
-            // Purgar apps en espera en 1-Clic
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(activeTheme.subCardBg)
-                    .border(1.dp, activeTheme.subCardBorder, RoundedCornerShape(8.dp))
-                    .clickable {
-                        val next = !currentSettings.purgeCachedAppsOnOneClick
-                        onUpdateSettings(
-                            currentSettings.copy(purgeCachedAppsOnOneClick = next),
-                            null
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(
+                            checked = currentSettings.purgeCachedAppsOnOneClick,
+                            onCheckedChange = null,
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = activeTheme.accentPrimary,
+                                uncheckedColor = activeTheme.textSecondary,
+                                checkmarkColor = activeTheme.accentPrimaryButtonFg
+                            ),
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Purgar Caché de RAM en espera al usar 'Optimizar Todo (1-Clic)'",
+                            color = activeTheme.textPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
-                    .padding(12.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(
-                        checked = currentSettings.purgeCachedAppsOnOneClick,
-                        onCheckedChange = null,
-                        colors = CheckboxDefaults.colors(
-                            checkedColor = activeTheme.accentPrimary,
-                            uncheckedColor = activeTheme.textSecondary,
-                            checkmarkColor = activeTheme.accentPrimaryButtonFg
-                        ),
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Purgar Caché de RAM en espera al usar 'Optimizar Todo (1-Clic)'",
-                        color = activeTheme.textPrimary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
                 }
             }
         }
 
-        // Caché del Sistema y Frecuencia de Monitoreo
+        // Frecuencia de Monitoreo
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1613,48 +1492,11 @@ private fun SettingsContent(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
-                text = "⚡ CACHÉ DEL SISTEMA Y MONITOREO EN TIEMPO REAL",
+                text = "⚡ MONITOREO EN TIEMPO REAL",
                 color = activeTheme.textSecondary,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold
             )
-
-            // Barrido profundo de residuales
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(activeTheme.subCardBg)
-                    .border(1.dp, activeTheme.subCardBorder, RoundedCornerShape(8.dp))
-                    .clickable {
-                        val next = !currentSettings.deepCleanResiduals
-                        onUpdateSettings(
-                            currentSettings.copy(deepCleanResiduals = next),
-                            null
-                        )
-                    }
-                    .padding(12.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(
-                        checked = currentSettings.deepCleanResiduals,
-                        onCheckedChange = null,
-                        colors = CheckboxDefaults.colors(
-                            checkedColor = activeTheme.accentPrimary,
-                            uncheckedColor = activeTheme.textSecondary,
-                            checkmarkColor = activeTheme.accentPrimaryButtonFg
-                        ),
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Incluir limpieza de archivos residuales (.tmp / .log)",
-                        color = activeTheme.textPrimary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
 
             // Frecuencia de actualización
             Column(

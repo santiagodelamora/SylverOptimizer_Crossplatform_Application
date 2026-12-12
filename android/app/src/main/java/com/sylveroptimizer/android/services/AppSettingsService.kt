@@ -8,7 +8,6 @@ data class AppSettingsData(
     var autoOptimizeEnabled: Boolean = false,
     var autoOptimizeThresholdPercent: Int = 85,
     var telemetryIntervalMs: Int = 1000,
-    var deepCleanResiduals: Boolean = true,
     var purgeCachedAppsOnOneClick: Boolean = true
 )
 
@@ -43,23 +42,23 @@ data class ColorThemeDefinition(
     val bannerBorder: Color
 )
 
-class AppSettingsService(context: Context) {
+class AppSettingsService(context: Context) : SettingsStore {
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    val themes: List<ColorThemeDefinition> = buildThemes()
+    override val themes: List<ColorThemeDefinition> = buildThemes()
 
-    var current: AppSettingsData = loadSettings()
+    override var current: AppSettingsData = loadSettings()
         private set
 
-    fun getThemeById(id: String?): ColorThemeDefinition {
+    override fun getThemeById(id: String?): ColorThemeDefinition {
         if (!id.isNullOrBlank()) {
             themes.firstOrNull { it.id.equals(id, ignoreCase = true) }?.let { return it }
         }
         return themes.first()
     }
 
-    fun saveSettings(updated: AppSettingsData = current) {
+    override fun saveSettings(updated: AppSettingsData) {
         current = updated.copy(
             autoOptimizeThresholdPercent = updated.autoOptimizeThresholdPercent.coerceIn(65, 95),
             telemetryIntervalMs = if (updated.telemetryIntervalMs in listOf(500, 1000, 2000)) {
@@ -73,12 +72,12 @@ class AppSettingsService(context: Context) {
             .putBoolean(KEY_AUTO_OPTIMIZE, current.autoOptimizeEnabled)
             .putInt(KEY_AUTO_THRESHOLD, current.autoOptimizeThresholdPercent)
             .putInt(KEY_TELEMETRY_INTERVAL, current.telemetryIntervalMs)
-            .putBoolean(KEY_DEEP_CLEAN_RESIDUALS, current.deepCleanResiduals)
             .putBoolean(KEY_PURGE_CACHED_ONE_CLICK, current.purgeCachedAppsOnOneClick)
+            .remove(KEY_LEGACY_DEEP_CLEAN_RESIDUALS)
             .apply()
     }
 
-    fun resetToDefaults(): AppSettingsData {
+    override fun resetToDefaults(): AppSettingsData {
         val defaults = AppSettingsData()
         saveSettings(defaults)
         return current
@@ -94,7 +93,6 @@ class AppSettingsService(context: Context) {
             autoOptimizeEnabled = prefs.getBoolean(KEY_AUTO_OPTIMIZE, false),
             autoOptimizeThresholdPercent = threshold,
             telemetryIntervalMs = interval,
-            deepCleanResiduals = prefs.getBoolean(KEY_DEEP_CLEAN_RESIDUALS, true),
             purgeCachedAppsOnOneClick = prefs.getBoolean(KEY_PURGE_CACHED_ONE_CLICK, true)
         )
     }
@@ -105,8 +103,10 @@ class AppSettingsService(context: Context) {
         private const val KEY_AUTO_OPTIMIZE = "auto_optimize_enabled"
         private const val KEY_AUTO_THRESHOLD = "auto_optimize_threshold"
         private const val KEY_TELEMETRY_INTERVAL = "telemetry_interval_ms"
-        private const val KEY_DEEP_CLEAN_RESIDUALS = "deep_clean_residuals"
         private const val KEY_PURGE_CACHED_ONE_CLICK = "purge_cached_one_click"
+
+        /** Opción eliminada (barrido de .tmp/.log en Descargas); se borra de las preferencias al guardar. */
+        private const val KEY_LEGACY_DEEP_CLEAN_RESIDUALS = "deep_clean_residuals"
 
         private fun hex(hexString: String): Color {
             val clean = hexString.removePrefix("#")

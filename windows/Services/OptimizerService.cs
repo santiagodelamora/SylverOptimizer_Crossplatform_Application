@@ -4,9 +4,15 @@ using System.Diagnostics;
 using System.IO;
 using System.Security.Principal;
 using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 
 namespace SylverOptimizer.Services;
 
+/// <summary>
+/// Resultado de una acción sobre la RAM. <see cref="FreedRamMb"/> es el aumento medido de memoria física
+/// disponible (0 si no subió). <see cref="CachePurgedMb"/> es cuánto bajó la caché del sistema al purgar
+/// la Standby List; esa caché ya contaba como memoria disponible, así que no se suma como RAM liberada.
+/// </summary>
 public sealed record RamOptimizationResult(
     bool Success,
     int ProcessesTrimmed,
@@ -24,11 +30,12 @@ public sealed record DiskCacheScanResult(
 public sealed record DiskCacheCleanResult(
     int FilesDeleted,
     int FilesInUseSkipped,
+    int FilesRecentKept,
     double FreedDiskMb,
     bool DnsFlushed,
     string SummaryMessage);
 
-public sealed class OptimizerService
+public sealed class OptimizerService : IRamOptimizer
 {
     public bool IsRunningAsAdmin { get; }
 
@@ -69,6 +76,8 @@ public sealed class OptimizerService
             var startInfo = new ProcessStartInfo
             {
                 FileName = exePath,
+                // La instancia nueva espera a que esta libere el mutex de instancia única en vez de salir
+                Arguments = SingleInstanceGuard.ElevatedRelaunchArgument,
                 UseShellExecute = true,
                 Verb = "runas"
             };
@@ -145,7 +154,8 @@ public sealed class OptimizerService
     }
 
     /// <summary>
-    /// Libera la memoria RAM (Working Sets) de todos los procesos accesibles usando EmptyWorkingSet.
+    /// Libera la memoria RAM (Working Sets) de todos los procesos accesibles. Como Administrador lo
+    /// hace el kernel en una sola llamada; si no, se recorta cada proceso con EmptyWorkingSet.
     /// </summary>
     public Task<RamOptimizationResult> ReleaseRamWorkingSetsAsync()
     {
@@ -154,86 +164,95 @@ public sealed class OptimizerService
             var (availBefore, _) = GetCurrentMemoryState();
             int trimmedCount = 0;
             int skippedCount = 0;
-            long measuredProcessReductionBytes = 0;
-            int currentPid = Environment.ProcessId;
 
-            Process[] processes = Process.GetProcesses();
-            foreach (var proc in processes)
+            // MemoryEmptyWorkingSets ya recorta todos los procesos: hacerlo además uno por uno
+            // repetía el mismo trabajo
+            bool trimmedByKernel = IsRunningAsAdmin && TryEmptyAllWorkingSetsViaKernel();
+            if (!trimmedByKernel)
             {
-                try
-                {
-                    if (proc.Id <= 4 || proc.Id == currentPid)
-                    {
-                        skippedCount++;
-                        continue;
-                    }
-
-                    long wsBefore = proc.WorkingSet64;
-                    bool ok = NativeMethods.EmptyWorkingSet(proc.Handle);
-                    if (ok)
-                    {
-                        trimmedCount++;
-                        try
-                        {
-                            proc.Refresh();
-                            long wsAfter = proc.WorkingSet64;
-                            if (wsBefore > wsAfter)
-                            {
-                                measuredProcessReductionBytes += (wsBefore - wsAfter);
-                            }
-                        }
-                        catch
-                        {
-                            // Ignorar si el proceso terminó durante la medición
-                        }
-                    }
-                    else
-                    {
-                        skippedCount++;
-                    }
-                }
-                catch
-                {
-                    skippedCount++;
-                }
-                finally
-                {
-                    proc.Dispose();
-                }
+                TrimEachProcessWorkingSet(out trimmedCount, out skippedCount);
             }
 
-            // Si tiene permisos de Administrador, ejecutar también el vaciado global del kernel
-            if (IsRunningAsAdmin)
-            {
-                EnablePrivilege(NativeMethods.SE_PROFILE_SINGLE_PROCESS_NAME);
-                int cmdEmptyWs = (int)NativeMethods.SYSTEM_MEMORY_LIST_COMMAND.MemoryEmptyWorkingSets;
-                NativeMethods.NtSetSystemInformation(
-                    NativeMethods.SystemMemoryListInformation,
-                    ref cmdEmptyWs,
-                    sizeof(int));
-            }
-
-            GC.Collect(2, GCCollectionMode.Forced, true, true);
-            GC.WaitForPendingFinalizers();
-
+            // Solo cuenta lo que subió la memoria disponible: las páginas recortadas que quedan en la
+            // lista de modificadas todavía no están disponibles
             var (availAfter, _) = GetCurrentMemoryState();
-            double netSystemFreedMb = availAfter > availBefore
-                ? (availAfter - availBefore) / (1024.0 * 1024.0)
-                : 0.0;
-            double processTrimmedMb = measuredProcessReductionBytes / (1024.0 * 1024.0);
-            double effectiveFreedMb = Math.Max(netSystemFreedMb, processTrimmedMb * 0.75);
+            double availGainMb = BytesGainToMb(availBefore, availAfter);
 
-            string summary = $"RAM liberada: {effectiveFreedMb:N1} MB ({trimmedCount} procesos optimizados, {skippedCount} protegidos del sistema omitidos).";
+            string summary = trimmedByKernel
+                ? $"Memoria disponible: +{availGainMb:N1} MB (el kernel recortó los working sets de todos los procesos)."
+                : $"Memoria disponible: +{availGainMb:N1} MB ({trimmedCount} procesos recortados, {skippedCount} omitidos por protección o falta de acceso).";
 
             return new RamOptimizationResult(
                 Success: true,
                 ProcessesTrimmed: trimmedCount,
                 ProcessesProtectedOrSkipped: skippedCount,
-                FreedRamMb: effectiveFreedMb,
+                FreedRamMb: availGainMb,
                 CachePurgedMb: 0,
                 StandbyPurgedKernel: false,
                 SummaryMessage: summary);
         });
+    }
+
+    /// <summary>
+    /// Pide al kernel que recorte los working sets de todos los procesos (MemoryEmptyWorkingSets).
+    /// Requiere permisos de Administrador; devuelve false si el kernel rechazó la llamada.
+    /// </summary>
+    private static bool TryEmptyAllWorkingSetsViaKernel()
+    {
+        EnablePrivilege(NativeMethods.SE_PROFILE_SINGLE_PROCESS_NAME);
+        int cmdEmptyWs = (int)NativeMethods.SYSTEM_MEMORY_LIST_COMMAND.MemoryEmptyWorkingSets;
+        uint status = NativeMethods.NtSetSystemInformation(
+            NativeMethods.SystemMemoryListInformation,
+            ref cmdEmptyWs,
+            sizeof(int));
+        return status == 0;
+    }
+
+    /// <summary>
+    /// Recorta con EmptyWorkingSet el working set de cada proceso accesible. Se omiten el proceso
+    /// Idle, System y esta app.
+    /// </summary>
+    private static void TrimEachProcessWorkingSet(out int trimmedCount, out int skippedCount)
+    {
+        trimmedCount = 0;
+        skippedCount = 0;
+        int currentPid = Environment.ProcessId;
+
+        Process[] processes = Process.GetProcesses();
+        foreach (var proc in processes)
+        {
+            try
+            {
+                if (proc.Id <= 4 || proc.Id == currentPid)
+                {
+                    skippedCount++;
+                    continue;
+                }
+
+                if (NativeMethods.EmptyWorkingSet(proc.Handle))
+                {
+                    trimmedCount++;
+                }
+                else
+                {
+                    skippedCount++;
+                }
+            }
+            catch
+            {
+                skippedCount++;
+            }
+            finally
+            {
+                proc.Dispose();
+            }
+        }
+    }
+
+    /// <summary>Aumento entre dos lecturas en MB, o 0 si no subió.</summary>
+    private static double BytesGainToMb(ulong before, ulong after)
+    {
+        return after > before ? (after - before) / (1024.0 * 1024.0) : 0.0;
     }
 
     /// <summary>
@@ -270,13 +289,10 @@ public sealed class OptimizerService
 
             var (availAfter, cacheAfter) = GetCurrentMemoryState();
 
-            double cachePurgedMb = cacheBefore > cacheAfter
-                ? (cacheBefore - cacheAfter) / (1024.0 * 1024.0)
-                : 0.0;
-            double availGainMb = availAfter > availBefore
-                ? (availAfter - availBefore) / (1024.0 * 1024.0)
-                : 0.0;
-            double reportedMb = Math.Max(cachePurgedMb, availGainMb);
+            // La Standby List ya contaba como memoria disponible: vaciarla descarta caché pero casi
+            // no cambia la memoria disponible, así que ambos valores se informan por separado
+            double cachePurgedMb = BytesGainToMb(cacheAfter, cacheBefore);
+            double availGainMb = BytesGainToMb(availBefore, availAfter);
 
             if (!kernelSuccess)
             {
@@ -290,30 +306,41 @@ public sealed class OptimizerService
                     SummaryMessage: "Para vaciar la Standby List del kernel de Windows 11 se requieren permisos de Administrador. Haz clic en 'Elevar a Administrador' arriba a la derecha.");
             }
 
-            string msg = reportedMb > 1.0
-                ? $"Caché de RAM (Standby List) vaciada: {reportedMb:N1} MB purgados correctamente."
-                : "Standby List y páginas modificadas de RAM purgadas correctamente (la caché ya estaba optimizada).";
+            string msg = cachePurgedMb >= 1.0
+                ? $"Standby List vaciada: {cachePurgedMb:N1} MB de caché descartados (memoria disponible: +{availGainMb:N1} MB)."
+                : $"Standby List vaciada: la caché en espera ya estaba casi vacía (memoria disponible: +{availGainMb:N1} MB).";
 
             return new RamOptimizationResult(
                 Success: true,
                 ProcessesTrimmed: 0,
                 ProcessesProtectedOrSkipped: 0,
                 FreedRamMb: availGainMb,
-                CachePurgedMb: reportedMb,
+                CachePurgedMb: cachePurgedMb,
                 StandbyPurgedKernel: true,
                 SummaryMessage: msg);
         });
     }
 
     /// <summary>
-    /// Libera el Working Set de un proceso específico por PID.
+    /// Libera el Working Set de un proceso específico por PID en un hilo de fondo: EmptyWorkingSet sobre un
+    /// proceso grande puede tardar y no debe congelar la interfaz.
     /// </summary>
-    public (bool Success, double FreedMb, string Message) TrimSingleProcess(int pid, string processName)
+    public Task<(bool Success, double FreedMb, string Message)> TrimSingleProcessAsync(int pid, string processName)
+    {
+        return Task.Run(() => TrimSingleProcess(pid, processName));
+    }
+
+    /// <summary>
+    /// Libera el Working Set de un proceso específico por PID. FreedMb es el aumento medido de memoria
+    /// disponible; el mensaje informa además cuánto bajó el working set del proceso.
+    /// </summary>
+    private (bool Success, double FreedMb, string Message) TrimSingleProcess(int pid, string processName)
     {
         try
         {
+            var (availBefore, _) = GetCurrentMemoryState();
             using var proc = Process.GetProcessById(pid);
-            long before = proc.WorkingSet64;
+            long wsBefore = proc.WorkingSet64;
             bool ok = NativeMethods.EmptyWorkingSet(proc.Handle);
             if (!ok)
             {
@@ -321,9 +348,13 @@ public sealed class OptimizerService
             }
 
             proc.Refresh();
-            long after = proc.WorkingSet64;
-            double freedMb = before > after ? (before - after) / (1024.0 * 1024.0) : 0.0;
-            return (true, freedMb, $"Proceso '{processName}' (PID {pid}) optimizado: {freedMb:N1} MB liberados.");
+            long wsAfter = proc.WorkingSet64;
+            var (availAfter, _) = GetCurrentMemoryState();
+
+            double wsReducedMb = wsBefore > wsAfter ? (wsBefore - wsAfter) / (1024.0 * 1024.0) : 0.0;
+            double availGainMb = BytesGainToMb(availBefore, availAfter);
+            return (true, availGainMb,
+                $"Proceso '{processName}' (PID {pid}): working set reducido en {wsReducedMb:N1} MB; memoria disponible +{availGainMb:N1} MB.");
         }
         catch (Exception ex)
         {
@@ -331,6 +362,214 @@ public sealed class OptimizerService
         }
     }
 
+    /// <summary>
+    /// Opciones de enumeración del escaneo y la limpieza: omiten junctions, symlinks y demás puntos
+    /// de reparación para no salir de la carpeta de caché. AttributesToSkip reemplaza el valor
+    /// predeterminado (Hidden | System), así que los temporales ocultos se siguen incluyendo.
+    /// </summary>
+    private static readonly EnumerationOptions SafeEnumeration = new()
+    {
+        AttributesToSkip = FileAttributes.ReparsePoint,
+        IgnoreInaccessible = true,
+        RecurseSubdirectories = false
+    };
+
+    /// <summary>
+    /// Antigüedad mínima para limpiar un archivo. Un temporal reciente puede seguir haciendo falta
+    /// aunque esté cerrado (instaladores pendientes de reinicio, apps que lo vuelven a abrir).
+    /// </summary>
+    internal static readonly TimeSpan MinCleanupAge = TimeSpan.FromDays(7);
+
+    internal enum DeleteOutcome
+    {
+        /// <summary>La entrada quedó marcada para borrado.</summary>
+        Deleted,
+
+        /// <summary>En uso, de solo lectura, sin permisos o carpeta no vacía.</summary>
+        Failed,
+
+        /// <summary>Punto de reparación o ruta real fuera de la carpeta raíz: no se toca.</summary>
+        Ignored,
+
+        /// <summary>Creada o modificada después del corte de antigüedad: se conserva.</summary>
+        TooRecent
+    }
+
+    /// <summary>Contadores de una pasada de limpieza.</summary>
+    internal sealed class CleanupTally
+    {
+        public int Deleted;
+        public int InUseSkipped;
+        public int RecentKept;
+        public long FreedBytes;
+
+        public void Add(DeleteOutcome outcome, long sizeBytes)
+        {
+            switch (outcome)
+            {
+                case DeleteOutcome.Deleted:
+                    Deleted++;
+                    FreedBytes += sizeBytes;
+                    break;
+                case DeleteOutcome.Failed:
+                    // Archivo en uso por un proceso activo, de solo lectura o sin permisos: se omite sin riesgo
+                    InUseSkipped++;
+                    break;
+                case DeleteOutcome.TooRecent:
+                    RecentKept++;
+                    break;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Un archivo es candidato si no se creó ni se modificó después del corte. Se miran ambas fechas
+    /// porque al extraer un comprimido se conserva la fecha de modificación original, pero la de
+    /// creación es la de la extracción.
+    /// </summary>
+    internal static bool IsFileOldEnough(DateTime creationUtc, DateTime lastWriteUtc, DateTime cutoffUtc)
+    {
+        return creationUtc < cutoffUtc && lastWriteUtc < cutoffUtc;
+    }
+
+    /// <summary>
+    /// Convierte un FILETIME a UTC. Una fecha inválida se trata como muy reciente para conservar el archivo.
+    /// </summary>
+    private static DateTime FileTimeToUtc(NativeMethods.FILETIME fileTime)
+    {
+        try
+        {
+            return DateTime.FromFileTimeUtc((long)fileTime.ToUInt64());
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return DateTime.MaxValue;
+        }
+    }
+
+    private static string? GetFinalPath(SafeFileHandle handle)
+    {
+        var buffer = new char[512];
+        uint length = NativeMethods.GetFinalPathNameByHandleW(
+            handle, buffer, (uint)buffer.Length, NativeMethods.FILE_NAME_NORMALIZED_DOS);
+
+        if (length >= buffer.Length)
+        {
+            // El búfer no alcanzó: length trae el tamaño necesario
+            buffer = new char[length];
+            length = NativeMethods.GetFinalPathNameByHandleW(
+                handle, buffer, (uint)buffer.Length, NativeMethods.FILE_NAME_NORMALIZED_DOS);
+        }
+
+        return length == 0 || length >= buffer.Length ? null : new string(buffer, 0, (int)length);
+    }
+
+    /// <summary>
+    /// Devuelve la ruta real de una carpeta raíz de limpieza. La raíz sí se resuelve aunque sea un
+    /// enlace (por ejemplo, %TEMP% redirigido a otra unidad por el usuario).
+    /// </summary>
+    internal static string? ResolveRootFinalPath(string rootPath)
+    {
+        using SafeFileHandle handle = NativeMethods.CreateFileW(
+            rootPath,
+            NativeMethods.FILE_READ_ATTRIBUTES,
+            NativeMethods.FILE_SHARE_READ | NativeMethods.FILE_SHARE_WRITE | NativeMethods.FILE_SHARE_DELETE,
+            IntPtr.Zero,
+            NativeMethods.OPEN_EXISTING,
+            NativeMethods.FILE_FLAG_BACKUP_SEMANTICS,
+            IntPtr.Zero);
+
+        if (handle.IsInvalid)
+        {
+            return null;
+        }
+
+        return GetFinalPath(handle)?.TrimEnd('\\');
+    }
+
+    /// <summary>
+    /// Borra un archivo o una carpeta vacía a través de su handle. La entrada se abre sin seguir
+    /// puntos de reparación, se comprueba que su ruta real siga dentro de la carpeta raíz y se marca
+    /// para borrado sobre ese mismo handle. Si alguien cambia una carpeta intermedia por una junction
+    /// entre la enumeración y el borrado, la ruta real queda fuera de la raíz y no se borra nada.
+    /// Solo se borran entradas anteriores a <paramref name="cutoffUtc"/>.
+    /// </summary>
+    internal static DeleteOutcome TryDeleteWithinRoot(
+        string path,
+        string rootFinalPath,
+        DateTime cutoffUtc,
+        out long sizeBytes)
+    {
+        sizeBytes = 0;
+
+        using SafeFileHandle handle = NativeMethods.CreateFileW(
+            path,
+            NativeMethods.DELETE | NativeMethods.FILE_READ_ATTRIBUTES,
+            NativeMethods.FILE_SHARE_READ | NativeMethods.FILE_SHARE_WRITE | NativeMethods.FILE_SHARE_DELETE,
+            IntPtr.Zero,
+            NativeMethods.OPEN_EXISTING,
+            NativeMethods.FILE_FLAG_BACKUP_SEMANTICS | NativeMethods.FILE_FLAG_OPEN_REPARSE_POINT,
+            IntPtr.Zero);
+
+        if (handle.IsInvalid)
+        {
+            // En uso por un proceso que no comparte el borrado, o sin permisos
+            return DeleteOutcome.Failed;
+        }
+
+        if (!NativeMethods.GetFileInformationByHandle(handle, out var info))
+        {
+            return DeleteOutcome.Failed;
+        }
+
+        if ((info.FileAttributes & NativeMethods.FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        {
+            return DeleteOutcome.Ignored;
+        }
+
+        string? finalPath = GetFinalPath(handle);
+        if (finalPath == null ||
+            !finalPath.StartsWith(rootFinalPath + "\\", StringComparison.OrdinalIgnoreCase))
+        {
+            return DeleteOutcome.Ignored;
+        }
+
+        DateTime creationUtc = FileTimeToUtc(info.CreationTime);
+        bool isDirectory = (info.FileAttributes & NativeMethods.FILE_ATTRIBUTE_DIRECTORY) != 0;
+
+        // En una carpeta la fecha de modificación cambia al borrar su contenido: solo cuenta la de creación
+        bool oldEnough = isDirectory
+            ? creationUtc < cutoffUtc
+            : IsFileOldEnough(creationUtc, FileTimeToUtc(info.LastWriteTime), cutoffUtc);
+        if (!oldEnough)
+        {
+            return DeleteOutcome.TooRecent;
+        }
+
+        if ((info.FileAttributes & NativeMethods.FILE_ATTRIBUTE_READONLY) != 0)
+        {
+            // Un archivo de solo lectura se respeta en vez de quitarle el atributo
+            return DeleteOutcome.Failed;
+        }
+
+        var disposition = new NativeMethods.FILE_DISPOSITION_INFO { DeleteFile = 1 };
+        if (!NativeMethods.SetFileInformationByHandle(
+                handle,
+                NativeMethods.FileDispositionInfo,
+                ref disposition,
+                (uint)System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.FILE_DISPOSITION_INFO>()))
+        {
+            return DeleteOutcome.Failed;
+        }
+
+        sizeBytes = (long)(((ulong)info.FileSizeHigh << 32) | info.FileSizeLow);
+        return DeleteOutcome.Deleted;
+    }
+
+    /// <summary>
+    /// Carpetas temporales que se limpian. Prefetch no se incluye: Windows lo usa para acelerar el
+    /// arranque de las apps y borrarlo solo las hace más lentas hasta que lo vuelve a generar.
+    /// </summary>
     private static List<string> GetSystemCacheDirectories()
     {
         var dirs = new List<string>();
@@ -349,19 +588,14 @@ public sealed class OptimizerService
             {
                 dirs.Add(winTemp);
             }
-
-            string prefetch = Path.Combine(winDir, "Prefetch");
-            if (Directory.Exists(prefetch))
-            {
-                dirs.Add(prefetch);
-            }
         }
 
         return dirs;
     }
 
     /// <summary>
-    /// Escanea archivos temporales y caché de sistema (%TEMP%, Windows\Temp, Prefetch, Thumbcache).
+    /// Escanea archivos temporales y caché de sistema (%TEMP%, Windows\Temp, Thumbcache).
+    /// Solo cuenta lo que la limpieza borraría: archivos con más de <see cref="MinCleanupAge"/>.
     /// </summary>
     public Task<DiskCacheScanResult> ScanSystemCacheAsync()
     {
@@ -369,10 +603,11 @@ public sealed class OptimizerService
         {
             int count = 0;
             long totalBytes = 0;
+            DateTime cutoffUtc = DateTime.UtcNow - MinCleanupAge;
 
             foreach (string dir in GetSystemCacheDirectories())
             {
-                ScanDirectorySafe(dir, ref count, ref totalBytes);
+                ScanDirectorySafe(dir, cutoffUtc, ref count, ref totalBytes);
             }
 
             // Caché de miniaturas de Windows Explorer
@@ -383,17 +618,9 @@ public sealed class OptimizerService
             {
                 try
                 {
-                    foreach (var file in Directory.EnumerateFiles(explorerCache, "thumbcache_*.db"))
+                    foreach (var file in Directory.EnumerateFiles(explorerCache, "thumbcache_*.db", SafeEnumeration))
                     {
-                        try
-                        {
-                            var fi = new FileInfo(file);
-                            totalBytes += fi.Length;
-                            count++;
-                        }
-                        catch
-                        {
-                        }
+                        CountIfOldEnough(file, cutoffUtc, ref count, ref totalBytes);
                     }
                 }
                 catch
@@ -405,30 +632,38 @@ public sealed class OptimizerService
             return new DiskCacheScanResult(
                 FileCount: count,
                 TotalSizeMb: mb,
-                DetailsMessage: $"Caché detectada: {mb:N1} MB en {count:N0} archivos temporales/prefetch.");
+                DetailsMessage: $"Caché detectada: {mb:N1} MB en {count:N0} archivos temporales con más de {MinCleanupAge.TotalDays:N0} días.");
         });
     }
 
-    private static void ScanDirectorySafe(string path, ref int count, ref long totalBytes)
+    private static void CountIfOldEnough(string file, DateTime cutoffUtc, ref int count, ref long totalBytes)
     {
         try
         {
-            foreach (string file in Directory.EnumerateFiles(path))
+            var fi = new FileInfo(file);
+            if (IsFileOldEnough(fi.CreationTimeUtc, fi.LastWriteTimeUtc, cutoffUtc))
             {
-                try
-                {
-                    var fi = new FileInfo(file);
-                    totalBytes += fi.Length;
-                    count++;
-                }
-                catch
-                {
-                }
+                totalBytes += fi.Length;
+                count++;
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static void ScanDirectorySafe(string path, DateTime cutoffUtc, ref int count, ref long totalBytes)
+    {
+        try
+        {
+            foreach (string file in Directory.EnumerateFiles(path, "*", SafeEnumeration))
+            {
+                CountIfOldEnough(file, cutoffUtc, ref count, ref totalBytes);
             }
 
-            foreach (string subDir in Directory.EnumerateDirectories(path))
+            foreach (string subDir in Directory.EnumerateDirectories(path, "*", SafeEnumeration))
             {
-                ScanDirectorySafe(subDir, ref count, ref totalBytes);
+                ScanDirectorySafe(subDir, cutoffUtc, ref count, ref totalBytes);
             }
         }
         catch
@@ -437,43 +672,42 @@ public sealed class OptimizerService
     }
 
     /// <summary>
-    /// Limpia archivos temporales huérfanos (%TEMP%, Windows\Temp, Prefetch), caché de miniaturas inactivas y vacía la caché DNS.
+    /// Limpia archivos temporales huérfanos (%TEMP%, Windows\Temp), caché de miniaturas inactivas y vacía la caché DNS.
     /// Los archivos en uso por Windows o aplicaciones abiertas son bloqueados por NTFS y se omiten de forma segura.
+    /// Los archivos con menos de <see cref="MinCleanupAge"/> se conservan.
     /// </summary>
     public Task<DiskCacheCleanResult> CleanSystemCacheAsync(bool flushDns = true)
     {
         return Task.Run(() =>
         {
-            int deleted = 0;
-            int skipped = 0;
-            long freedBytes = 0;
+            var tally = new CleanupTally();
+            DateTime cutoffUtc = DateTime.UtcNow - MinCleanupAge;
 
             foreach (string dir in GetSystemCacheDirectories())
             {
-                CleanDirectorySafe(dir, deleteRootDir: false, ref deleted, ref skipped, ref freedBytes);
+                string? rootFinalPath = ResolveRootFinalPath(dir);
+                if (rootFinalPath == null)
+                {
+                    continue;
+                }
+
+                CleanDirectorySafe(dir, rootFinalPath, cutoffUtc, deleteRootDir: false, tally);
             }
 
             string explorerCache = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 @"Microsoft\Windows\Explorer");
-            if (Directory.Exists(explorerCache))
+            string? explorerFinalPath = Directory.Exists(explorerCache)
+                ? ResolveRootFinalPath(explorerCache)
+                : null;
+            if (explorerFinalPath != null)
             {
                 try
                 {
-                    foreach (var file in Directory.EnumerateFiles(explorerCache, "thumbcache_*.db"))
+                    foreach (var file in Directory.EnumerateFiles(explorerCache, "thumbcache_*.db", SafeEnumeration))
                     {
-                        try
-                        {
-                            var fi = new FileInfo(file);
-                            long len = fi.Length;
-                            File.Delete(file);
-                            freedBytes += len;
-                            deleted++;
-                        }
-                        catch
-                        {
-                            skipped++;
-                        }
+                        var outcome = TryDeleteWithinRoot(file, explorerFinalPath, cutoffUtc, out long len);
+                        tally.Add(outcome, len);
                     }
                 }
                 catch
@@ -482,61 +716,46 @@ public sealed class OptimizerService
             }
 
             bool dnsFlushed = flushDns && FlushDnsCache();
-            double freedMb = freedBytes / (1024.0 * 1024.0);
+            double freedMb = tally.FreedBytes / (1024.0 * 1024.0);
 
             string dnsText = dnsFlushed ? " + Caché DNS vaciada" : "";
-            string msg = $"Caché del sistema limpiada: {freedMb:N1} MB eliminados ({deleted:N0} archivos borrados, {skipped:N0} en uso omitidos{dnsText}).";
+            string msg = $"Caché del sistema limpiada: {freedMb:N1} MB eliminados ({tally.Deleted:N0} archivos borrados, " +
+                $"{tally.InUseSkipped:N0} en uso omitidos, {tally.RecentKept:N0} de menos de {MinCleanupAge.TotalDays:N0} días conservados{dnsText}).";
 
             return new DiskCacheCleanResult(
-                FilesDeleted: deleted,
-                FilesInUseSkipped: skipped,
+                FilesDeleted: tally.Deleted,
+                FilesInUseSkipped: tally.InUseSkipped,
+                FilesRecentKept: tally.RecentKept,
                 FreedDiskMb: freedMb,
                 DnsFlushed: dnsFlushed,
                 SummaryMessage: msg);
         });
     }
 
-    private static void CleanDirectorySafe(
+    internal static void CleanDirectorySafe(
         string path,
+        string rootFinalPath,
+        DateTime cutoffUtc,
         bool deleteRootDir,
-        ref int deleted,
-        ref int skipped,
-        ref long freedBytes)
+        CleanupTally tally)
     {
         try
         {
-            foreach (string file in Directory.EnumerateFiles(path))
+            foreach (string file in Directory.EnumerateFiles(path, "*", SafeEnumeration))
             {
-                try
-                {
-                    var fi = new FileInfo(file);
-                    long len = fi.Length;
-                    fi.IsReadOnly = false;
-                    File.Delete(file);
-                    freedBytes += len;
-                    deleted++;
-                }
-                catch
-                {
-                    // Archivo actualmente en uso por un proceso activo: se omite sin riesgo
-                    skipped++;
-                }
+                var outcome = TryDeleteWithinRoot(file, rootFinalPath, cutoffUtc, out long len);
+                tally.Add(outcome, len);
             }
 
-            foreach (string subDir in Directory.EnumerateDirectories(path))
+            foreach (string subDir in Directory.EnumerateDirectories(path, "*", SafeEnumeration))
             {
-                CleanDirectorySafe(subDir, deleteRootDir: true, ref deleted, ref skipped, ref freedBytes);
+                CleanDirectorySafe(subDir, rootFinalPath, cutoffUtc, deleteRootDir: true, tally);
             }
 
             if (deleteRootDir)
             {
-                try
-                {
-                    Directory.Delete(path, recursive: false);
-                }
-                catch
-                {
-                }
+                // Solo se borra si quedó vacía y es anterior al corte; si no, el borrado falla y se ignora
+                TryDeleteWithinRoot(path, rootFinalPath, cutoffUtc, out _);
             }
         }
         catch

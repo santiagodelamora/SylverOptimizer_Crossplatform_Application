@@ -1,0 +1,4 @@
+# El script gradlew debe tener saltos LF para ejecutarse en Linux/macOS (CI), y gradlew.bat CRLF para Windows
+/gradlew        text eol=lf
+*.bat           text eol=crlf
+*.jar           binary

@@ -63,7 +63,7 @@ ES: Agrega las opciones de intervalo de telemetría de 0.5s, 1.0s y 2.0s en el p
 
 **Para la versión de Android (`android/`):**
 - **JDK:** Java 17 o superior.
-- **SDK:** Android SDK Platform 35 (`minSdk = 26`, `targetSdk = 35`) y Gradle 8.10.2.
+- **SDK:** Android SDK Platform 35 (`minSdk = 26`, `targetSdk = 35`). Gradle 8.10.2 lo provee el wrapper (`gradlew` / `gradlew.bat`); no hace falta instalarlo.
 - **IDE recomendado:** Android Studio Ladybug o superior (Kotlin 2.0 + Jetpack Compose).
 
 ### 4. Compilación y Pruebas Locales
@@ -77,9 +77,10 @@ dotnet restore
 dotnet build SylverOptimizer.csproj --configuration Release
 dotnet run --configuration Release
 
-# 📱 Compilar APK versión Android
+# 📱 Compilar APK versión Android (el Gradle wrapper descarga Gradle 8.10.2 si hace falta)
+# Sin el keystore de producción el APK de release sale sin firmar: sirve igual para validar R8
 cd ../android
-gradle assembleRelease
+.\gradlew.bat assembleRelease
 ```
 
 ### 5. Estándares de Código y Diseño
@@ -142,7 +143,7 @@ ES: <Detailed explanation in Spanish of what changed and why.>
 
 **For the Android Mobile version (`android/`):**
 - **JDK:** Java 17 or newer.
-- **SDK:** Android SDK Platform 35 (`minSdk = 26`, `targetSdk = 35`) and Gradle 8.10.2.
+- **SDK:** Android SDK Platform 35 (`minSdk = 26`, `targetSdk = 35`). Gradle 8.10.2 is provided by the wrapper (`gradlew` / `gradlew.bat`); no separate install is needed.
 - **Recommended IDE:** Android Studio Ladybug or newer (Kotlin 2.0 + Jetpack Compose).
 
 ### 4. Building & Testing Locally
@@ -156,9 +157,10 @@ dotnet restore
 dotnet build SylverOptimizer.csproj --configuration Release
 dotnet run --configuration Release
 
-# 📱 Build Android Release APK
+# 📱 Build Android APK (the Gradle wrapper downloads Gradle 8.10.2 if needed)
+# Without the production keystore the release APK is unsigned: it still validates R8
 cd ../android
-gradle assembleRelease
+.\gradlew.bat assembleRelease
 ```
 
 ### 5. Coding & UI Standards

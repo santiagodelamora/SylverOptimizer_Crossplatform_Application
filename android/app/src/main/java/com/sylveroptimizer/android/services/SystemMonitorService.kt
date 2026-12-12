@@ -11,14 +11,23 @@ import android.content.pm.PackageManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Process
+import android.os.SystemClock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
 
+/**
+ * Lectura de telemetría del sistema.
+ *
+ * [cpuFrequencyPercent] es la frecuencia actual media de los núcleos activos como porcentaje de su
+ * frecuencia máxima. No es el uso de CPU: desde Android 8 las apps no pueden leer /proc/stat. Vale
+ * null si no hubo lectura (el dispositivo bloquea cpufreq en sysfs o la lectura falló).
+ * [batteryTempCelsius] es la temperatura de la batería (no del SoC); null si el sistema no la informa.
+ */
 data class SystemMetricsSnapshot(
-    val cpuUsagePercent: Double,
+    val cpuFrequencyPercent: Double?,
     val ramUsagePercent: Double,
     val totalRamGb: Double,
     val usedRamGb: Double,
@@ -28,70 +37,47 @@ data class SystemMetricsSnapshot(
     val swapTotalGb: Double,
     val availableRamBytes: Long,
     val systemCacheBytes: Long,
-    val activePackageCount: Int,
-    val threadCount: Int,
-    val batteryTempCelsius: Double
+    val batteryTempCelsius: Double?
 )
 
-data class ProcessMemoryItem(
+/**
+ * App usada recientemente según UsageStatsManager. Android no deja que una app vea la RAM de otras,
+ * así que la lista muestra el último uso real en vez de una estimación de memoria.
+ */
+data class RecentAppItem(
     val packageName: String,
     val appName: String,
-    val estimatedMb: Double,
-    val formattedRam: String,
-    val isSystemApp: Boolean
+    val lastUsedMs: Long
 )
 
-class SystemMonitorService(private val context: Context) {
+class SystemMonitorService(private val context: Context) : SystemMonitor {
 
     private val activityManager =
         context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
 
-    val logicalCores: Int = Runtime.getRuntime().availableProcessors()
-    val cpuModelName: String = readCpuModelName()
-    val deviceArchitecture: String = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"
+    override val logicalCores: Int = Runtime.getRuntime().availableProcessors()
+    override val cpuModelName: String = readCpuModelName()
+    override val deviceArchitecture: String = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"
 
-    private var lastCpuPercent: Double = 18.0
+    /** false si el dispositivo no deja leer las frecuencias de CPU en sysfs (la métrica se muestra N/D). */
+    override val cpuFrequencyReadable: Boolean = readCpuFrequencyPercent() != null
+
+    /** Etiqueta y si se puede abrir, por paquete: cargarlas es lo más costoso de la lista de apps. */
+    private data class AppMeta(val label: String, val launchable: Boolean)
+
+    private val appMetaCache = ConcurrentHashMap<String, AppMeta>()
+
     @Volatile
-    private var cachedActivePackageCount: Int = 24
+    private var cachedBatteryTempCelsius: Double? = null
+
     @Volatile
-    private var lastPackageCountTimeMs: Long = 0L
+    private var lastBatteryReadMs: Long = 0L
 
-    fun invalidatePackageCache() {
-        lastPackageCountTimeMs = 0L
-    }
-
-    fun createInitialSnapshot(): SystemMetricsSnapshot {
-        val memInfo = ActivityManager.MemoryInfo()
-        activityManager.getMemoryInfo(memInfo)
-
-        val totalBytes = memInfo.totalMem.coerceAtLeast(1L)
-        val availBytes = memInfo.availMem.coerceAtLeast(0L)
-        val usedBytes = (totalBytes - availBytes).coerceAtLeast(0L)
-        val ramPercent = (usedBytes.toDouble() * 100.0 / totalBytes.toDouble()).coerceIn(0.0, 100.0)
-        val bytesPerGb = 1024.0 * 1024.0 * 1024.0
-
-        return SystemMetricsSnapshot(
-            cpuUsagePercent = lastCpuPercent,
-            ramUsagePercent = ramPercent,
-            totalRamGb = totalBytes / bytesPerGb,
-            usedRamGb = usedBytes / bytesPerGb,
-            availableRamGb = availBytes / bytesPerGb,
-            systemCacheGb = 0.0,
-            swapUsedGb = 0.0,
-            swapTotalGb = 0.0,
-            availableRamBytes = availBytes,
-            systemCacheBytes = 0L,
-            activePackageCount = cachedActivePackageCount,
-            threadCount = (logicalCores * 3),
-            batteryTempCelsius = 32.0
-        )
-    }
-
-    suspend fun getMetricsSnapshotAsync(): SystemMetricsSnapshot = withContext(Dispatchers.IO) {
+    override suspend fun getMetricsSnapshotAsync(): SystemMetricsSnapshot = withContext(Dispatchers.IO) {
         getMetricsSnapshot()
     }
 
-    fun hasUsageStatsPermission(): Boolean {
+    override fun hasUsageStatsPermission(): Boolean {
         return try {
             val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
             val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -114,7 +100,7 @@ class SystemMonitorService(private val context: Context) {
         }
     }
 
-    fun getMetricsSnapshot(): SystemMetricsSnapshot {
+    override fun getMetricsSnapshot(): SystemMetricsSnapshot {
         val memInfo = ActivityManager.MemoryInfo()
         activityManager.getMemoryInfo(memInfo)
 
@@ -128,15 +114,13 @@ class SystemMonitorService(private val context: Context) {
         val swapTotalBytes = procMem.swapTotalBytes
         val swapUsedBytes = (procMem.swapTotalBytes - procMem.swapFreeBytes).coerceAtLeast(0L)
 
-        val cpuPercent = readCpuUsagePercent()
+        val cpuFrequencyPercent = readCpuFrequencyPercent()
         val batteryTemp = readBatteryTemperatureCelsius()
-        val threads = readActiveThreadCount()
-        val activeApps = countActiveBackgroundPackages()
 
         val bytesPerGb = 1024.0 * 1024.0 * 1024.0
 
         return SystemMetricsSnapshot(
-            cpuUsagePercent = cpuPercent.coerceIn(0.0, 100.0),
+            cpuFrequencyPercent = cpuFrequencyPercent,
             ramUsagePercent = ramPercent,
             totalRamGb = totalBytes / bytesPerGb,
             usedRamGb = usedBytes / bytesPerGb,
@@ -146,111 +130,74 @@ class SystemMonitorService(private val context: Context) {
             swapTotalGb = swapTotalBytes / bytesPerGb,
             availableRamBytes = availBytes,
             systemCacheBytes = cachedBytes,
-            activePackageCount = activeApps,
-            threadCount = threads,
             batteryTempCelsius = batteryTemp
         )
     }
 
     /**
-     * Calcula la carga de CPU leyendo las frecuencias actuales y máximas de cada núcleo
-     * en /sys/devices/system/cpu/cpuX/cpufreq/, compatible con Android 8 a Android 15 sin Root.
+     * Frecuencia actual media de los núcleos activos como porcentaje de su frecuencia máxima,
+     * leída de /sys/devices/system/cpu/cpuX/cpufreq/ sin root. No es el uso de CPU. Los núcleos
+     * apagados o ilegibles se omiten; devuelve null si no se pudo leer ninguno.
      */
-    private fun readCpuUsagePercent(): Double {
-        try {
-            var activeRatioSum = 0.0
-            var readableCores = 0
+    private fun readCpuFrequencyPercent(): Double? {
+        var ratioSum = 0.0
+        var readableCores = 0
 
-            for (core in 0 until logicalCores) {
+        for (core in 0 until logicalCores) {
+            try {
                 val curFile = File("/sys/devices/system/cpu/cpu$core/cpufreq/scaling_cur_freq")
                 val maxFile = File("/sys/devices/system/cpu/cpu$core/cpufreq/cpuinfo_max_freq")
-                val minFile = File("/sys/devices/system/cpu/cpu$core/cpufreq/cpuinfo_min_freq")
-
-                if (curFile.canRead() && maxFile.canRead()) {
-                    val curFreq = curFile.readText().trim().toLongOrNull() ?: continue
-                    val maxFreq = maxFile.readText().trim().toLongOrNull() ?: continue
-                    val minFreq = if (minFile.canRead()) {
-                        minFile.readText().trim().toLongOrNull() ?: 0L
-                    } else {
-                        0L
-                    }
-
-                    if (maxFreq > 0L) {
-                        val span = (maxFreq - minFreq).coerceAtLeast(1L)
-                        val normalized = ((curFreq - minFreq).coerceAtLeast(0L).toDouble() / span.toDouble())
-                            .coerceIn(0.05, 1.0)
-                        activeRatioSum += normalized
-                        readableCores++
-                    }
+                if (!curFile.canRead() || !maxFile.canRead()) {
+                    continue
                 }
-            }
 
-            if (readableCores > 0) {
-                val measured = (activeRatioSum / readableCores.toDouble()) * 100.0
-                lastCpuPercent = (lastCpuPercent * 0.35 + measured * 0.65).coerceIn(2.0, 100.0)
-                return lastCpuPercent
+                val curFreq = curFile.readText().trim().toLongOrNull() ?: continue
+                val maxFreq = maxFile.readText().trim().toLongOrNull() ?: continue
+                if (maxFreq > 0L) {
+                    ratioSum += (curFreq.toDouble() / maxFreq.toDouble()).coerceIn(0.0, 1.0)
+                    readableCores++
+                }
+            } catch (_: Exception) {
             }
-        } catch (_: Exception) {
         }
 
-        // Fallback basado en memoria de proceso y carga del runtime si el dispositivo restringe sysfs
-        val rt = Runtime.getRuntime()
-        val heapRatio = (rt.totalMemory() - rt.freeMemory()).toDouble() / rt.maxMemory().coerceAtLeast(1L)
-        val estimated = (12.0 + heapRatio * 45.0).coerceIn(4.0, 95.0)
-        lastCpuPercent = (lastCpuPercent * 0.5 + estimated * 0.5)
-        return lastCpuPercent
+        return if (readableCores > 0) ratioSum / readableCores * 100.0 else null
     }
 
-    private fun readBatteryTemperatureCelsius(): Double {
-        return try {
+    /**
+     * Temperatura de la batería en °C, o null si el sistema no la informa. Cambia despacio, así que se
+     * consulta al sistema como mucho cada [BATTERY_REFRESH_INTERVAL_MS] en vez de en cada lectura.
+     */
+    private fun readBatteryTemperatureCelsius(): Double? {
+        val now = SystemClock.elapsedRealtime()
+        if (lastBatteryReadMs != 0L && now - lastBatteryReadMs < BATTERY_REFRESH_INTERVAL_MS) {
+            return cachedBatteryTempCelsius
+        }
+
+        val temperature = try {
             val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-            val rawTemp = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 320) ?: 320
-            rawTemp / 10.0
+            val rawTemp = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+            if (rawTemp == null || rawTemp == Int.MIN_VALUE) null else rawTemp / 10.0
         } catch (_: Exception) {
-            32.0
+            null
         }
-    }
 
-    private data class ProcMemData(
-        val cachedPlusBuffersBytes: Long,
-        val swapTotalBytes: Long,
-        val swapFreeBytes: Long
-    )
+        cachedBatteryTempCelsius = temperature
+        lastBatteryReadMs = now
+        return temperature
+    }
 
     private fun readProcMemInfo(): ProcMemData {
-        var cachedKb = 0L
-        var buffersKb = 0L
-        var swapTotalKb = 0L
-        var swapFreeKb = 0L
-
-        try {
+        return try {
             val file = File("/proc/meminfo")
             if (file.canRead()) {
-                file.forEachLine { line ->
-                    when {
-                        line.startsWith("Cached:") -> cachedKb = extractKbValue(line)
-                        line.startsWith("Buffers:") -> buffersKb = extractKbValue(line)
-                        line.startsWith("SwapTotal:") -> swapTotalKb = extractKbValue(line)
-                        line.startsWith("SwapFree:") -> swapFreeKb = extractKbValue(line)
-                    }
-                }
+                file.useLines { lines -> parseProcMemInfo(lines) }
+            } else {
+                parseProcMemInfo(emptySequence())
             }
         } catch (_: Exception) {
+            parseProcMemInfo(emptySequence())
         }
-
-        return ProcMemData(
-            cachedPlusBuffersBytes = (cachedKb + buffersKb) * 1024L,
-            swapTotalBytes = swapTotalKb * 1024L,
-            swapFreeBytes = swapFreeKb * 1024L
-        )
-    }
-
-    private fun extractKbValue(line: String): Long {
-        return line.substringAfter(':')
-            .trim()
-            .split(Regex("\\s+"))
-            .firstOrNull()
-            ?.toLongOrNull() ?: 0L
     }
 
     private fun readCpuModelName(): String {
@@ -285,126 +232,83 @@ class SystemMonitorService(private val context: Context) {
         return "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL} (${Build.HARDWARE})"
     }
 
-    private fun readActiveThreadCount(): Int {
-        try {
-            val statusFile = File("/proc/self/status")
-            if (statusFile.canRead()) {
-                val parsed = statusFile.useLines { lines ->
-                    lines.firstNotNullOfOrNull { line ->
-                        if (line.startsWith("Threads:")) {
-                            line.substringAfter(':').trim().toIntOrNull()
-                        } else {
-                            null
-                        }
-                    }
-                }
-                if (parsed != null && parsed > 0) {
-                    return parsed.coerceAtLeast(logicalCores * 3)
-                }
-            }
-        } catch (_: Exception) {
-        }
-        return Thread.activeCount().coerceAtLeast(logicalCores * 3)
-    }
-
-    private fun countActiveBackgroundPackages(): Int {
-        val now = System.currentTimeMillis()
-        if ((now - lastPackageCountTimeMs) in 1L..4_000L) {
-            return cachedActivePackageCount
-        }
-        return try {
-            val pm = context.packageManager
-            val apps = pm.getInstalledApplications(0)
-            val count = apps.count { app ->
-                (app.flags and ApplicationInfo.FLAG_STOPPED) == 0 &&
-                    app.packageName != context.packageName
-            }.coerceAtLeast(1)
-            cachedActivePackageCount = count
-            lastPackageCountTimeMs = now
-            count
-        } catch (_: Exception) {
-            cachedActivePackageCount
-        }
-    }
-
     /**
-     * Obtiene las aplicaciones activas / en caché con mayor impacto en memoria.
-     * Utiliza UsageStatsManager si el permiso está activo, o la lista de paquetes activos no detenidos.
+     * Apps que el usuario puede abrir, usadas en las últimas [RECENT_WINDOW_HOURS] horas y no
+     * detenidas, de la más reciente a la más antigua. Requiere el permiso Acceso a Uso: sin él
+     * devuelve una lista vacía, porque Android no deja saber qué apps están en memoria ni cuánta RAM usan.
      */
-    fun getTopRamProcesses(limit: Int = 12): List<ProcessMemoryItem> {
+    override fun getRecentlyUsedApps(limit: Int): List<RecentAppItem> {
+        if (!hasUsageStatsPermission()) {
+            return emptyList()
+        }
+
         val pm = context.packageManager
         val ownPkg = context.packageName
-        val results = mutableListOf<ProcessMemoryItem>()
+        val now = System.currentTimeMillis()
+        val windowStart = now - RECENT_WINDOW_HOURS * 60L * 60L * 1000L
 
-        try {
-            val recentPackages = mutableMapOf<String, Long>()
-            if (hasUsageStatsPermission()) {
-                val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
-                val now = System.currentTimeMillis()
-                val stats = usm.queryUsageStats(
-                    UsageStatsManager.INTERVAL_DAILY,
-                    now - 1000L * 60L * 60L * 12L,
-                    now
-                )
-                stats?.forEach { stat ->
-                    if (stat.packageName != ownPkg && stat.lastTimeUsed > 0) {
-                        recentPackages[stat.packageName] = max(
-                            recentPackages[stat.packageName] ?: 0L,
-                            stat.lastTimeUsed
-                        )
+        return try {
+            val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+            val lastUsedByPackage = mutableMapOf<String, Long>()
+
+            // Los buckets diarios pueden empezar antes de la ventana: se filtra por la fecha de último uso
+            usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, windowStart, now)?.forEach { stat ->
+                if (stat.packageName != ownPkg && stat.lastTimeUsed >= windowStart) {
+                    lastUsedByPackage[stat.packageName] =
+                        max(lastUsedByPackage[stat.packageName] ?: 0L, stat.lastTimeUsed)
+                }
+            }
+
+            lastUsedByPackage.entries
+                .sortedByDescending { it.value }
+                .asSequence()
+                .mapNotNull { (pkg, lastUsed) ->
+                    // El estado de detención cambia: se consulta siempre. Etiqueta e ícono van en caché.
+                    val app = getApplicationInfoOrNull(pm, pkg) ?: return@mapNotNull null
+                    if ((app.flags and ApplicationInfo.FLAG_STOPPED) != 0) {
+                        return@mapNotNull null
                     }
+
+                    val meta = appMetaCache.getOrPut(pkg) {
+                        val label = try {
+                            pm.getApplicationLabel(app).toString()
+                        } catch (_: Exception) {
+                            pkg.substringAfterLast('.')
+                        }
+                        AppMeta(label = label, launchable = pm.getLaunchIntentForPackage(pkg) != null)
+                    }
+
+                    // Solo apps con ícono para abrir: deja fuera servicios y la interfaz del sistema
+                    if (!meta.launchable) {
+                        return@mapNotNull null
+                    }
+                    RecentAppItem(packageName = pkg, appName = meta.label, lastUsedMs = lastUsed)
                 }
-            }
-
-            val installedApps = pm.getInstalledApplications(PackageManager.GET_META_DATA)
-            val activeCandidates = installedApps.filter { app ->
-                app.packageName != ownPkg &&
-                    (app.flags and ApplicationInfo.FLAG_STOPPED) == 0 &&
-                    (recentPackages.containsKey(app.packageName) ||
-                        (app.flags and ApplicationInfo.FLAG_SYSTEM) == 0)
-            }
-
-            for (app in activeCandidates) {
-                val label = try {
-                    pm.getApplicationLabel(app).toString()
-                } catch (_: Exception) {
-                    app.packageName.substringAfterLast('.')
-                }
-
-                val isSystem = (app.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-                val apkFile = try {
-                    File(app.sourceDir ?: "")
-                } catch (_: Exception) {
-                    null
-                }
-                val apkMb = if (apkFile != null && apkFile.exists()) {
-                    apkFile.length().toDouble() / (1024.0 * 1024.0)
-                } else {
-                    42.0
-                }
-
-                val recencyBoost = if (recentPackages.containsKey(app.packageName)) 1.35 else 0.85
-                val estimatedWorkingSetMb = ((apkMb * 1.4 + 48.0) * recencyBoost).coerceIn(28.0, 680.0)
-
-                results.add(
-                    ProcessMemoryItem(
-                        packageName = app.packageName,
-                        appName = label,
-                        estimatedMb = estimatedWorkingSetMb,
-                        formattedRam = String.format(Locale.US, "%.1f MB", estimatedWorkingSetMb),
-                        isSystemApp = isSystem
-                    )
-                )
-            }
+                .take(limit)
+                .toList()
         } catch (_: Exception) {
+            emptyList()
         }
+    }
 
-        return results
-            .sortedWith(
-                compareByDescending<ProcessMemoryItem> { !it.isSystemApp }
-                    .thenByDescending { it.estimatedMb }
-            )
-            .take(limit)
+    private fun getApplicationInfoOrNull(pm: PackageManager, packageName: String): ApplicationInfo? {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getApplicationInfo(packageName, PackageManager.ApplicationInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getApplicationInfo(packageName, 0)
+            }
+        } catch (_: PackageManager.NameNotFoundException) {
+            null
+        }
+    }
+
+    companion object {
+        /** Ventana de la lista de apps usadas recientemente. */
+        const val RECENT_WINDOW_HOURS = 12L
+
+        private const val BATTERY_REFRESH_INTERVAL_MS = 15_000L
     }
 }
 
