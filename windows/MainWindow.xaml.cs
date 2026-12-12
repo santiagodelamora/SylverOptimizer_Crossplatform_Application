@@ -701,6 +701,9 @@ public partial class MainWindow : Window
         ScanDiskCacheButton.IsEnabled = enabled;
         CleanDiskCacheButton.IsEnabled = enabled;
         RefreshProcessesButton.IsEnabled = enabled;
+
+        // Incluye los botones "Liberar" de cada fila de la lista de procesos
+        TopProcessesListBox.IsEnabled = enabled;
     }
 
     private void AddLog(string message)
@@ -904,9 +907,15 @@ public partial class MainWindow : Window
 
     private async void TrimSingleProcessButton_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is Button { Tag: ProcessMemoryItem item })
+        if (_isBusyOptimizing || sender is not Button { Tag: ProcessMemoryItem item })
         {
-            var (success, freedMb, message) = _optimizerService.TrimSingleProcess(item.Pid, item.Name);
+            return;
+        }
+
+        SetButtonsEnabled(false);
+        try
+        {
+            var (success, freedMb, message) = await _optimizerService.TrimSingleProcessAsync(item.Pid, item.Name);
             if (success && freedMb > 0)
             {
                 _sessionFreedRamMb += freedMb;
@@ -918,6 +927,10 @@ public partial class MainWindow : Window
 
             UpdateTelemetryUi();
             await RefreshTopProcessesAsync();
+        }
+        finally
+        {
+            SetButtonsEnabled(true);
         }
     }
 

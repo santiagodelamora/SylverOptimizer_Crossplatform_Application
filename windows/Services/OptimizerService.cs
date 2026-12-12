@@ -320,10 +320,19 @@ public sealed class OptimizerService
     }
 
     /// <summary>
+    /// Libera el Working Set de un proceso específico por PID en un hilo de fondo: EmptyWorkingSet sobre un
+    /// proceso grande puede tardar y no debe congelar la interfaz.
+    /// </summary>
+    public Task<(bool Success, double FreedMb, string Message)> TrimSingleProcessAsync(int pid, string processName)
+    {
+        return Task.Run(() => TrimSingleProcess(pid, processName));
+    }
+
+    /// <summary>
     /// Libera el Working Set de un proceso específico por PID. FreedMb es el aumento medido de memoria
     /// disponible; el mensaje informa además cuánto bajó el working set del proceso.
     /// </summary>
-    public (bool Success, double FreedMb, string Message) TrimSingleProcess(int pid, string processName)
+    private (bool Success, double FreedMb, string Message) TrimSingleProcess(int pid, string processName)
     {
         try
         {
