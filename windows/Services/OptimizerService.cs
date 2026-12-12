@@ -537,6 +537,10 @@ public sealed class OptimizerService
         return DeleteOutcome.Deleted;
     }
 
+    /// <summary>
+    /// Carpetas temporales que se limpian. Prefetch no se incluye: Windows lo usa para acelerar el
+    /// arranque de las apps y borrarlo solo las hace más lentas hasta que lo vuelve a generar.
+    /// </summary>
     private static List<string> GetSystemCacheDirectories()
     {
         var dirs = new List<string>();
@@ -555,19 +559,13 @@ public sealed class OptimizerService
             {
                 dirs.Add(winTemp);
             }
-
-            string prefetch = Path.Combine(winDir, "Prefetch");
-            if (Directory.Exists(prefetch))
-            {
-                dirs.Add(prefetch);
-            }
         }
 
         return dirs;
     }
 
     /// <summary>
-    /// Escanea archivos temporales y caché de sistema (%TEMP%, Windows\Temp, Prefetch, Thumbcache).
+    /// Escanea archivos temporales y caché de sistema (%TEMP%, Windows\Temp, Thumbcache).
     /// Solo cuenta lo que la limpieza borraría: archivos con más de <see cref="MinCleanupAge"/>.
     /// </summary>
     public Task<DiskCacheScanResult> ScanSystemCacheAsync()
@@ -605,7 +603,7 @@ public sealed class OptimizerService
             return new DiskCacheScanResult(
                 FileCount: count,
                 TotalSizeMb: mb,
-                DetailsMessage: $"Caché detectada: {mb:N1} MB en {count:N0} archivos temporales/prefetch con más de {MinCleanupAge.TotalDays:N0} días.");
+                DetailsMessage: $"Caché detectada: {mb:N1} MB en {count:N0} archivos temporales con más de {MinCleanupAge.TotalDays:N0} días.");
         });
     }
 
@@ -645,7 +643,7 @@ public sealed class OptimizerService
     }
 
     /// <summary>
-    /// Limpia archivos temporales huérfanos (%TEMP%, Windows\Temp, Prefetch), caché de miniaturas inactivas y vacía la caché DNS.
+    /// Limpia archivos temporales huérfanos (%TEMP%, Windows\Temp), caché de miniaturas inactivas y vacía la caché DNS.
     /// Los archivos en uso por Windows o aplicaciones abiertas son bloqueados por NTFS y se omiten de forma segura.
     /// Los archivos con menos de <see cref="MinCleanupAge"/> se conservan.
     /// </summary>

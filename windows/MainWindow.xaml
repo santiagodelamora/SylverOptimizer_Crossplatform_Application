@@ -601,15 +601,15 @@
                                     x:Name="ScanDiskCacheButton"
                                     Style="{StaticResource SecondaryActionButton}"
                                     Click="ScanDiskCacheButton_Click"
-                                    ToolTip="Analiza cuánto espacio ocupan los archivos temporales (%TEMP%, Windows\Temp, Prefetch y Thumbcache)."
+                                    ToolTip="Analiza cuánto espacio ocupan los archivos temporales con más de 7 días (%TEMP%, Windows\Temp y caché de miniaturas)."
                                     Content="🔍 Analizar Caché"/>
 
                             <Button Grid.Column="2"
                                     x:Name="CleanDiskCacheButton"
                                     Style="{StaticResource CyanActionButton}"
                                     Click="CleanDiskCacheButton_Click"
-                                    ToolTip="Elimina archivos temporales huérfanos (%TEMP%, Windows\Temp, Prefetch) y vacía la caché DNS."
-                                    Content="🗑️ Limpiar Caché Temporal + Prefetch + DNS"/>
+                                    ToolTip="Elimina archivos temporales con más de 7 días (%TEMP%, Windows\Temp y caché de miniaturas) y, si está activado, vacía la caché DNS."
+                                    Content="🗑️ Limpiar Caché Temporal + DNS"/>
                         </Grid>
                     </Grid>
                 </Border>
@@ -1077,7 +1077,7 @@
                                               Checked="CleaningOptionsCheckBox_Changed"
                                               Unchecked="CleaningOptionsCheckBox_Changed"
                                               Content="Vaciar caché DNS (ipconfig /flushdns) al limpiar caché"/>
-                                    <TextBlock Text="Refresca la resolución de nombres de red junto con la limpieza de archivos temporales (%TEMP% y Prefetch)."
+                                    <TextBlock Text="Refresca la resolución de nombres de red junto con la limpieza de archivos temporales (%TEMP% y Windows\Temp)."
                                                FontSize="11.5"
                                                Foreground="{DynamicResource TextSecondaryBrush}"
                                                TextWrapping="Wrap"

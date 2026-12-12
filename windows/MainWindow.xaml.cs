@@ -106,7 +106,7 @@ public partial class MainWindow : Window
         else
         {
             AdminElevateButton.Content = "🛡️ Elevar a Administrador (Standby List)";
-            AdminElevateButton.ToolTip = "Reinicia la aplicación con permisos de Administrador para desbloquear el vaciado de la Standby List del kernel y Prefetch.";
+            AdminElevateButton.ToolTip = "Reinicia la aplicación con permisos de Administrador para desbloquear el vaciado de la Standby List del kernel y la limpieza de C:\\Windows\\Temp.";
         }
     }
 
@@ -429,8 +429,8 @@ public partial class MainWindow : Window
         if (CleanDiskCacheButton != null)
         {
             CleanDiskCacheButton.Content = flushDns
-                ? "🗑️ Limpiar Caché Temporal + Prefetch + DNS"
-                : "🗑️ Limpiar Caché Temporal + Prefetch";
+                ? "🗑️ Limpiar Caché Temporal + DNS"
+                : "🗑️ Limpiar Caché Temporal";
         }
     }
 
@@ -726,7 +726,7 @@ public partial class MainWindow : Window
                 AddLog(standbyResult.SummaryMessage);
             }
 
-            // 3. Limpiar Caché Temporal, Prefetch y (opcionalmente) DNS
+            // 3. Limpiar Caché Temporal y (opcionalmente) DNS
             bool flushDns = _settingsService.Current.FlushDnsOnClean;
             var diskResult = await _optimizerService.CleanSystemCacheAsync(flushDns);
             _sessionCleanedCacheMb += diskResult.FreedDiskMb;
