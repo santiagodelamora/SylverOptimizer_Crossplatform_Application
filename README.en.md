@@ -9,8 +9,8 @@ A real-time hardware telemetry and optimization suite featuring **100% native ap
 
 You can download and install both versions directly from the official **GitHub Releases** page:
 
-- 🖥️ **Windows 10 / 11 (x64):** **[Download `SylverOptimizer_Setup_v1.1.0.exe` (Self-Contained Installer)](https://github.com/santiagodelamora/SylverOptimizer_Crossplatform_Application/releases/latest/download/SylverOptimizer_Setup_v1.1.0.exe)**
-- 📱 **Android 8.0+ (Native APK):** **[Download `SylverOptimizer_Android_v1.1.0.apk`](https://github.com/santiagodelamora/SylverOptimizer_Crossplatform_Application/releases/latest/download/SylverOptimizer_Android_v1.1.0.apk)**
+- 🖥️ **Windows 10 / 11 (x64):** **[Download `SylverOptimizer_Setup.exe` (latest version, self-contained installer)](https://github.com/santiagodelamora/SylverOptimizer_Crossplatform_Application/releases/latest/download/SylverOptimizer_Setup.exe)**
+- 📱 **Android 8.0+ (Native APK):** **[Download `SylverOptimizer_Android.apk` (latest version)](https://github.com/santiagodelamora/SylverOptimizer_Crossplatform_Application/releases/latest/download/SylverOptimizer_Android.apk)**
 - 📋 **[View all versions on GitHub Releases](https://github.com/santiagodelamora/SylverOptimizer_Crossplatform_Application/releases)**
 
 ## ✨ Key Features

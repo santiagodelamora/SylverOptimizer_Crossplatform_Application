@@ -72,6 +72,8 @@ jobs:
           }
           & $iscc "/DMyAppVersion=${{ needs.version.outputs.number }}" "Installer\SylverOptimizer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Copia con nombre fijo: los enlaces releases/latest/download/ del README no cambian entre versiones
+          Copy-Item "Installer\Output\SylverOptimizer_Setup_v${{ needs.version.outputs.number }}.exe" "Installer\Output\SylverOptimizer_Setup.exe"
 
       - name: Upload Windows Installer Artifact / Subir instalador de Windows
         uses: actions/upload-artifact@v4
@@ -132,6 +134,8 @@ jobs:
           VERSION="${{ needs.version.outputs.number }}"
           ./gradlew assembleRelease -PappVersionName="$VERSION"
           cp app/build/outputs/apk/release/app-release.apk "app/build/outputs/apk/release/SylverOptimizer_Android_v${VERSION}.apk"
+          # Copia con nombre fijo: los enlaces releases/latest/download/ del README no cambian entre versiones
+          cp app/build/outputs/apk/release/app-release.apk "app/build/outputs/apk/release/SylverOptimizer_Android.apk"
 
       - name: Verify APK Signature / Verificar firma del APK
         working-directory: android
@@ -148,7 +152,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: SylverOptimizer-Android-APK
-          path: android/app/build/outputs/apk/release/SylverOptimizer_Android_*.apk
+          path: android/app/build/outputs/apk/release/SylverOptimizer_Android*.apk
 
   publish-release:
     name: Publish GitHub Release (.exe & .apk)
