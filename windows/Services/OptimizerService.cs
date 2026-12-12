@@ -8,6 +8,11 @@ using Microsoft.Win32.SafeHandles;
 
 namespace SylverOptimizer.Services;
 
+/// <summary>
+/// Resultado de una acción sobre la RAM. <see cref="FreedRamMb"/> es el aumento medido de memoria física
+/// disponible (0 si no subió). <see cref="CachePurgedMb"/> es cuánto bajó la caché del sistema al purgar
+/// la Standby List; esa caché ya contaba como memoria disponible, así que no se suma como RAM liberada.
+/// </summary>
 public sealed record RamOptimizationResult(
     bool Success,
     int ProcessesTrimmed,
@@ -157,35 +162,29 @@ public sealed class OptimizerService
             var (availBefore, _) = GetCurrentMemoryState();
             int trimmedCount = 0;
             int skippedCount = 0;
-            long measuredProcessReductionBytes = 0;
 
             // MemoryEmptyWorkingSets ya recorta todos los procesos: hacerlo además uno por uno
             // repetía el mismo trabajo
             bool trimmedByKernel = IsRunningAsAdmin && TryEmptyAllWorkingSetsViaKernel();
             if (!trimmedByKernel)
             {
-                measuredProcessReductionBytes = TrimEachProcessWorkingSet(out trimmedCount, out skippedCount);
+                TrimEachProcessWorkingSet(out trimmedCount, out skippedCount);
             }
 
-            GC.Collect(2, GCCollectionMode.Forced, true, true);
-            GC.WaitForPendingFinalizers();
-
+            // Solo cuenta lo que subió la memoria disponible: las páginas recortadas que quedan en la
+            // lista de modificadas todavía no están disponibles
             var (availAfter, _) = GetCurrentMemoryState();
-            double netSystemFreedMb = availAfter > availBefore
-                ? (availAfter - availBefore) / (1024.0 * 1024.0)
-                : 0.0;
-            double processTrimmedMb = measuredProcessReductionBytes / (1024.0 * 1024.0);
-            double effectiveFreedMb = Math.Max(netSystemFreedMb, processTrimmedMb * 0.75);
+            double availGainMb = BytesGainToMb(availBefore, availAfter);
 
             string summary = trimmedByKernel
-                ? $"RAM liberada: {effectiveFreedMb:N1} MB (el kernel recortó los working sets de todos los procesos)."
-                : $"RAM liberada: {effectiveFreedMb:N1} MB ({trimmedCount} procesos optimizados, {skippedCount} protegidos del sistema omitidos).";
+                ? $"Memoria disponible: +{availGainMb:N1} MB (el kernel recortó los working sets de todos los procesos)."
+                : $"Memoria disponible: +{availGainMb:N1} MB ({trimmedCount} procesos recortados, {skippedCount} omitidos por protección o falta de acceso).";
 
             return new RamOptimizationResult(
                 Success: true,
                 ProcessesTrimmed: trimmedCount,
                 ProcessesProtectedOrSkipped: skippedCount,
-                FreedRamMb: effectiveFreedMb,
+                FreedRamMb: availGainMb,
                 CachePurgedMb: 0,
                 StandbyPurgedKernel: false,
                 SummaryMessage: summary);
@@ -208,14 +207,13 @@ public sealed class OptimizerService
     }
 
     /// <summary>
-    /// Recorta con EmptyWorkingSet el working set de cada proceso accesible y devuelve cuántos bytes
-    /// bajaron en total. Se omiten el proceso Idle, System y esta app.
+    /// Recorta con EmptyWorkingSet el working set de cada proceso accesible. Se omiten el proceso
+    /// Idle, System y esta app.
     /// </summary>
-    private static long TrimEachProcessWorkingSet(out int trimmedCount, out int skippedCount)
+    private static void TrimEachProcessWorkingSet(out int trimmedCount, out int skippedCount)
     {
         trimmedCount = 0;
         skippedCount = 0;
-        long reductionBytes = 0;
         int currentPid = Environment.ProcessId;
 
         Process[] processes = Process.GetProcesses();
@@ -229,24 +227,9 @@ public sealed class OptimizerService
                     continue;
                 }
 
-                long wsBefore = proc.WorkingSet64;
-                bool ok = NativeMethods.EmptyWorkingSet(proc.Handle);
-                if (ok)
+                if (NativeMethods.EmptyWorkingSet(proc.Handle))
                 {
                     trimmedCount++;
-                    try
-                    {
-                        proc.Refresh();
-                        long wsAfter = proc.WorkingSet64;
-                        if (wsBefore > wsAfter)
-                        {
-                            reductionBytes += (wsBefore - wsAfter);
-                        }
-                    }
-                    catch
-                    {
-                        // Ignorar si el proceso terminó durante la medición
-                    }
                 }
                 else
                 {
@@ -262,8 +245,12 @@ public sealed class OptimizerService
                 proc.Dispose();
             }
         }
+    }
 
-        return reductionBytes;
+    /// <summary>Aumento entre dos lecturas en MB, o 0 si no subió.</summary>
+    private static double BytesGainToMb(ulong before, ulong after)
+    {
+        return after > before ? (after - before) / (1024.0 * 1024.0) : 0.0;
     }
 
     /// <summary>
@@ -300,13 +287,10 @@ public sealed class OptimizerService
 
             var (availAfter, cacheAfter) = GetCurrentMemoryState();
 
-            double cachePurgedMb = cacheBefore > cacheAfter
-                ? (cacheBefore - cacheAfter) / (1024.0 * 1024.0)
-                : 0.0;
-            double availGainMb = availAfter > availBefore
-                ? (availAfter - availBefore) / (1024.0 * 1024.0)
-                : 0.0;
-            double reportedMb = Math.Max(cachePurgedMb, availGainMb);
+            // La Standby List ya contaba como memoria disponible: vaciarla descarta caché pero casi
+            // no cambia la memoria disponible, así que ambos valores se informan por separado
+            double cachePurgedMb = BytesGainToMb(cacheAfter, cacheBefore);
+            double availGainMb = BytesGainToMb(availBefore, availAfter);
 
             if (!kernelSuccess)
             {
@@ -320,30 +304,32 @@ public sealed class OptimizerService
                     SummaryMessage: "Para vaciar la Standby List del kernel de Windows 11 se requieren permisos de Administrador. Haz clic en 'Elevar a Administrador' arriba a la derecha.");
             }
 
-            string msg = reportedMb > 1.0
-                ? $"Caché de RAM (Standby List) vaciada: {reportedMb:N1} MB purgados correctamente."
-                : "Standby List y páginas modificadas de RAM purgadas correctamente (la caché ya estaba optimizada).";
+            string msg = cachePurgedMb >= 1.0
+                ? $"Standby List vaciada: {cachePurgedMb:N1} MB de caché descartados (memoria disponible: +{availGainMb:N1} MB)."
+                : $"Standby List vaciada: la caché en espera ya estaba casi vacía (memoria disponible: +{availGainMb:N1} MB).";
 
             return new RamOptimizationResult(
                 Success: true,
                 ProcessesTrimmed: 0,
                 ProcessesProtectedOrSkipped: 0,
                 FreedRamMb: availGainMb,
-                CachePurgedMb: reportedMb,
+                CachePurgedMb: cachePurgedMb,
                 StandbyPurgedKernel: true,
                 SummaryMessage: msg);
         });
     }
 
     /// <summary>
-    /// Libera el Working Set de un proceso específico por PID.
+    /// Libera el Working Set de un proceso específico por PID. FreedMb es el aumento medido de memoria
+    /// disponible; el mensaje informa además cuánto bajó el working set del proceso.
     /// </summary>
     public (bool Success, double FreedMb, string Message) TrimSingleProcess(int pid, string processName)
     {
         try
         {
+            var (availBefore, _) = GetCurrentMemoryState();
             using var proc = Process.GetProcessById(pid);
-            long before = proc.WorkingSet64;
+            long wsBefore = proc.WorkingSet64;
             bool ok = NativeMethods.EmptyWorkingSet(proc.Handle);
             if (!ok)
             {
@@ -351,9 +337,13 @@ public sealed class OptimizerService
             }
 
             proc.Refresh();
-            long after = proc.WorkingSet64;
-            double freedMb = before > after ? (before - after) / (1024.0 * 1024.0) : 0.0;
-            return (true, freedMb, $"Proceso '{processName}' (PID {pid}) optimizado: {freedMb:N1} MB liberados.");
+            long wsAfter = proc.WorkingSet64;
+            var (availAfter, _) = GetCurrentMemoryState();
+
+            double wsReducedMb = wsBefore > wsAfter ? (wsBefore - wsAfter) / (1024.0 * 1024.0) : 0.0;
+            double availGainMb = BytesGainToMb(availBefore, availAfter);
+            return (true, availGainMb,
+                $"Proceso '{processName}' (PID {pid}): working set reducido en {wsReducedMb:N1} MB; memoria disponible +{availGainMb:N1} MB.");
         }
         catch (Exception ex)
         {

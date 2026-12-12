@@ -739,18 +739,22 @@ public partial class MainWindow : Window
 
             // 1. Liberar Working Sets de RAM
             var ramResult = await _optimizerService.ReleaseRamWorkingSetsAsync();
-            _sessionFreedRamMb += ramResult.FreedRamMb;
+            double availableGainMb = ramResult.FreedRamMb;
             AddLog(ramResult.SummaryMessage);
 
-            // 2. Purgar Standby List si es Administrador y está habilitado en Configuración
-            double standbyMb = 0;
+            // 2. Purgar Standby List si es Administrador y está habilitado en Configuración.
+            // La caché descartada se informa aparte: las páginas recortadas en el paso 1 pasan a la
+            // Standby List, así que sumarla a la RAM liberada las contaría dos veces.
+            double standbyCacheMb = 0;
             if (_optimizerService.IsRunningAsAdmin && _settingsService.Current.PurgeStandbyOnOneClick)
             {
                 var standbyResult = await _optimizerService.PurgeRamStandbyCacheAsync();
-                standbyMb = standbyResult.CachePurgedMb;
-                _sessionFreedRamMb += standbyResult.FreedRamMb;
+                standbyCacheMb = standbyResult.CachePurgedMb;
+                availableGainMb += standbyResult.FreedRamMb;
                 AddLog(standbyResult.SummaryMessage);
             }
+
+            _sessionFreedRamMb += availableGainMb;
 
             // 3. Limpiar Caché Temporal y (opcionalmente) DNS
             bool flushDns = _settingsService.Current.FlushDnsOnClean;
@@ -765,10 +769,10 @@ public partial class MainWindow : Window
             var postScan = await _optimizerService.ScanSystemCacheAsync();
             DiskCacheSizeText.Text = $"{postScan.TotalSizeMb:N1} MB";
 
-            double totalRamGain = ramResult.FreedRamMb + standbyMb;
+            string standbySuffix = standbyCacheMb > 0 ? $", {standbyCacheMb:N1} MB de caché en espera descartados" : "";
             string dnsSuffix = diskResult.DnsFlushed ? " (+ DNS vaciada)" : "";
             LastActionBannerText.Text =
-                $"✅ Optimización completada: {totalRamGain:N1} MB de RAM/Standby optimizados y {diskResult.FreedDiskMb:N1} MB de caché eliminados{dnsSuffix}.";
+                $"✅ Optimización completada: memoria disponible +{availableGainMb:N1} MB{standbySuffix} y {diskResult.FreedDiskMb:N1} MB de archivos temporales eliminados{dnsSuffix}.";
 
             AddLog("=== Optimización Integral 1-Clic finalizada con éxito ===");
         }
@@ -817,7 +821,8 @@ public partial class MainWindow : Window
             var result = await _optimizerService.PurgeRamStandbyCacheAsync();
             if (result.Success)
             {
-                _sessionFreedRamMb += result.CachePurgedMb;
+                // Solo cuenta la memoria disponible ganada, no la caché descartada
+                _sessionFreedRamMb += result.FreedRamMb;
                 UpdateSessionCountersUi();
                 LastActionBannerText.Text = $"✅ {result.SummaryMessage}";
             }
