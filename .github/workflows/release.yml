@@ -5,13 +5,47 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Versión a compilar (X.Y.Z); debe coincidir con el archivo VERSION'
+        required: true
 
 permissions:
   contents: write
 
 jobs:
+  version:
+    name: Resolve Version / Resolver versión
+    runs-on: ubuntu-latest
+    outputs:
+      number: ${{ steps.resolve.outputs.number }}
+
+    steps:
+      - name: Checkout repository / Descargar código
+        uses: actions/checkout@v4
+
+      - name: Resolve and Validate Version / Resolver y validar versión
+        id: resolve
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          # La versión sale del tag (vX.Y.Z) o del input manual, y debe coincidir con el archivo VERSION
+          RAW="${INPUT_VERSION:-$GITHUB_REF_NAME}"
+          NUMBER="${RAW#v}"
+          if ! [[ "$NUMBER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Versión inválida '$RAW': se espera vX.Y.Z"
+            exit 1
+          fi
+          FILE_VERSION="$(tr -d '[:space:]' < VERSION)"
+          if [ "$NUMBER" != "$FILE_VERSION" ]; then
+            echo "::error::La versión $NUMBER no coincide con el archivo VERSION ($FILE_VERSION). Actualiza VERSION antes de crear el tag."
+            exit 1
+          fi
+          echo "number=$NUMBER" >> "$GITHUB_OUTPUT"
+
   release-windows:
     name: Build Windows Installer (.exe)
+    needs: version
     runs-on: windows-latest
 
     steps:
@@ -26,7 +60,7 @@ jobs:
       - name: Publish Single-File Win-x64 / Publicar ejecutable autocontenido
         working-directory: windows
         run: |
-          dotnet publish SylverOptimizer.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -o publish
+          dotnet publish SylverOptimizer.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:Version=${{ needs.version.outputs.number }} -o publish
 
       - name: Compile Installer with Inno Setup 6 / Compilar instalador .exe
         working-directory: windows
@@ -36,7 +70,8 @@ jobs:
           if (-not (Test-Path $iscc)) {
             choco install innosetup --yes --no-progress
           }
-          & $iscc "Installer\SylverOptimizer.iss"
+          & $iscc "/DMyAppVersion=${{ needs.version.outputs.number }}" "Installer\SylverOptimizer.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows Installer Artifact / Subir instalador de Windows
         uses: actions/upload-artifact@v4
@@ -46,6 +81,7 @@ jobs:
 
   release-android:
     name: Build Android App (.apk)
+    needs: version
     runs-on: ubuntu-latest
 
     steps:
@@ -93,12 +129,9 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          VERSION_TAG="${GITHUB_REF_NAME:-v1.1.0}"
-          if [[ "$VERSION_TAG" != v* ]]; then
-            VERSION_TAG="v1.1.0"
-          fi
-          ./gradlew assembleRelease
-          cp app/build/outputs/apk/release/app-release.apk "app/build/outputs/apk/release/SylverOptimizer_Android_${VERSION_TAG}.apk"
+          VERSION="${{ needs.version.outputs.number }}"
+          ./gradlew assembleRelease -PappVersionName="$VERSION"
+          cp app/build/outputs/apk/release/app-release.apk "app/build/outputs/apk/release/SylverOptimizer_Android_v${VERSION}.apk"
 
       - name: Verify APK Signature / Verificar firma del APK
         working-directory: android

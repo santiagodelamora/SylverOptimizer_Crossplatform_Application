@@ -1,5 +1,8 @@
 #define MyAppName "SylverOptimizer"
-#define MyAppVersion "1.1.0"
+; La versión llega por línea de comandos (ISCC /DMyAppVersion=X.Y.Z) desde el archivo VERSION de la raíz
+#ifndef MyAppVersion
+  #error Falta la versión: compila con ISCC /DMyAppVersion=X.Y.Z (lo hacen Crear_Instalador.bat y el workflow de release)
+#endif
 #define MyAppPublisher "Santiago De la Mora"
 #define MyAppURL "https://github.com/santiagodelamora/SylverOptimizer_Crossplatform_Application"
 #define MyAppExeName "SylverOptimizer.exe"
