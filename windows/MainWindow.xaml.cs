@@ -31,6 +31,8 @@ public partial class MainWindow : Window
     private bool _isBusyOptimizing;
     private bool _isSyncingSettingsUi;
     private readonly AutoOptimizePolicy _autoOptimizePolicy = new();
+    private string? _lastErrorText;
+    private DateTime _lastErrorUtc = DateTime.MinValue;
 
     private SolidColorBrush _currentAccentPrimaryBrush = new(Color.FromRgb(0x00, 0xE6, 0x76));
     private SolidColorBrush _currentAccentSecondaryBrush = new(Color.FromRgb(0x00, 0xB0, 0xFF));
@@ -710,6 +712,27 @@ public partial class MainWindow : Window
         {
             _activityLog.RemoveAt(_activityLog.Count - 1);
         }
+    }
+
+    /// <summary>
+    /// Muestra en el banner y el registro un error no controlado (lo llama App) sin cerrar la app.
+    /// El mismo error repetido en menos de 30 s se registra una vez, para no llenar el registro si
+    /// falla en cada ciclo de telemetría.
+    /// </summary>
+    public void ReportUnexpectedError(Exception exception)
+    {
+        string text = $"Error inesperado: {exception.Message}";
+        DateTime nowUtc = DateTime.UtcNow;
+        if (text == _lastErrorText && nowUtc - _lastErrorUtc < TimeSpan.FromSeconds(30))
+        {
+            return;
+        }
+
+        _lastErrorText = text;
+        _lastErrorUtc = nowUtc;
+
+        LastActionBannerText.Text = $"⚠️ {text}";
+        AddLog($"[Error] {text} (detalles en {ErrorLog.FilePath})");
     }
 
     private void UpdateSessionCountersUi()
