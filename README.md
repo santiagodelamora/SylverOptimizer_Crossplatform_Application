@@ -69,12 +69,13 @@ cd android
 - `windows/` — Aplicación nativa de escritorio para Windows 10/11 (**C# / WPF / .NET 10**):
   - `windows/Assets/app.ico` — Icono de la aplicación y del instalador de Windows.
   - `windows/Installer/SylverOptimizer.iss` — Script del instalador para Inno Setup 6 (distribuido en [GitHub Releases](https://github.com/santiagodelamora/SylverOptimizer_Crossplatform_Application/releases)).
-  - `windows/Services/` — Servicios de Windows (`NativeMethods.cs`, `SystemMonitorService.cs`, `OptimizerService.cs`, `AppSettingsService.cs`, `AutoOptimizePolicy.cs`, `ErrorLog.cs`, `SingleInstanceGuard.cs`).
-  - `windows/MainWindow.xaml` / `windows/MainWindow.xaml.cs` — Interfaz gráfica WPF para Windows 10/11.
+  - `windows/Services/` — Servicios de Windows (`NativeMethods.cs`, `SystemMonitorService.cs`, `OptimizerService.cs`, `AppSettingsService.cs`, `AutoOptimizePolicy.cs`, `ErrorLog.cs`, `SingleInstanceGuard.cs`) y sus interfaces (`ServiceContracts.cs`).
+  - `windows/ViewModels/DashboardViewModel.cs` — Estado y lógica del panel (telemetría, acciones, auto-optimización, registro), sin dependencias de WPF.
+  - `windows/MainWindow.xaml` / `windows/MainWindow.xaml.cs` — Interfaz gráfica WPF para Windows 10/11: muestra el estado del ViewModel y aplica los temas.
   - `windows/SylverOptimizer.Tests/` — Tests unitarios (xUnit).
 - `android/` — Aplicación nativa para Android escrita en **Kotlin + Jetpack Compose**:
-  - `android/app/src/main/java/com/sylveroptimizer/android/services/` — Servicios de Android (`SystemMonitorService.kt`, `OptimizerService.kt`, `AppSettingsService.kt`, `AutoOptimizePolicy.kt`, `ProcMemInfo.kt`).
-  - `android/app/src/main/java/com/sylveroptimizer/android/ui/` — Interfaz en Jetpack Compose con medidores circulares, gráficas de 60s y los 8 temas de color (`SylverOptimizerScreen.kt`, `TelemetryWidgets.kt`).
+  - `android/app/src/main/java/com/sylveroptimizer/android/services/` — Servicios de Android (`SystemMonitorService.kt`, `OptimizerService.kt`, `AppSettingsService.kt`, `AutoOptimizePolicy.kt`, `ProcMemInfo.kt`) y sus interfaces (`ServiceContracts.kt`).
+  - `android/app/src/main/java/com/sylveroptimizer/android/ui/` — Interfaz en Jetpack Compose con medidores circulares, gráficas de 60s y los 8 temas de color (`SylverOptimizerScreen.kt`, `TelemetryWidgets.kt`); el estado y la lógica viven en `SylverOptimizerViewModel.kt`.
   - `android/app/src/test/` — Tests unitarios (JUnit).
 - [`LICENSE`](./LICENSE) — Licencia de software libre **GNU General Public License v3.0 (GPLv3)**.
 

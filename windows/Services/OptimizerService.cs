@@ -35,7 +35,7 @@ public sealed record DiskCacheCleanResult(
     bool DnsFlushed,
     string SummaryMessage);
 
-public sealed class OptimizerService
+public sealed class OptimizerService : IRamOptimizer
 {
     public bool IsRunningAsAdmin { get; }
 

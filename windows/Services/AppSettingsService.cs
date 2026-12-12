@@ -96,7 +96,7 @@ public sealed class ThemeCardItem
     }
 }
 
-public sealed class AppSettingsService
+public sealed class AppSettingsService : ISettingsStore
 {
     /// <summary>
     /// Versión actual de los ajustes. 2: PurgeStandbyOnOneClick pasa a false por defecto.

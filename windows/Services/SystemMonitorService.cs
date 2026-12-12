@@ -28,7 +28,7 @@ public sealed record ProcessMemoryItem(
     double WorkingSetMb,
     string FormattedRam);
 
-public sealed class SystemMonitorService
+public sealed class SystemMonitorService : ISystemMonitor
 {
     private ulong _prevIdleTime;
     private ulong _prevKernelTime;
