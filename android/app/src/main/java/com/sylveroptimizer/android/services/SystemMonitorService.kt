@@ -50,17 +50,17 @@ data class RecentAppItem(
     val lastUsedMs: Long
 )
 
-class SystemMonitorService(private val context: Context) {
+class SystemMonitorService(private val context: Context) : SystemMonitor {
 
     private val activityManager =
         context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
 
-    val logicalCores: Int = Runtime.getRuntime().availableProcessors()
-    val cpuModelName: String = readCpuModelName()
-    val deviceArchitecture: String = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"
+    override val logicalCores: Int = Runtime.getRuntime().availableProcessors()
+    override val cpuModelName: String = readCpuModelName()
+    override val deviceArchitecture: String = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"
 
     /** false si el dispositivo no deja leer las frecuencias de CPU en sysfs (la métrica se muestra N/D). */
-    val cpuFrequencyReadable: Boolean = readCpuFrequencyPercent() != null
+    override val cpuFrequencyReadable: Boolean = readCpuFrequencyPercent() != null
 
     /** Etiqueta y si se puede abrir, por paquete: cargarlas es lo más costoso de la lista de apps. */
     private data class AppMeta(val label: String, val launchable: Boolean)
@@ -73,11 +73,11 @@ class SystemMonitorService(private val context: Context) {
     @Volatile
     private var lastBatteryReadMs: Long = 0L
 
-    suspend fun getMetricsSnapshotAsync(): SystemMetricsSnapshot = withContext(Dispatchers.IO) {
+    override suspend fun getMetricsSnapshotAsync(): SystemMetricsSnapshot = withContext(Dispatchers.IO) {
         getMetricsSnapshot()
     }
 
-    fun hasUsageStatsPermission(): Boolean {
+    override fun hasUsageStatsPermission(): Boolean {
         return try {
             val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
             val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -100,7 +100,7 @@ class SystemMonitorService(private val context: Context) {
         }
     }
 
-    fun getMetricsSnapshot(): SystemMetricsSnapshot {
+    override fun getMetricsSnapshot(): SystemMetricsSnapshot {
         val memInfo = ActivityManager.MemoryInfo()
         activityManager.getMemoryInfo(memInfo)
 
@@ -237,7 +237,7 @@ class SystemMonitorService(private val context: Context) {
      * detenidas, de la más reciente a la más antigua. Requiere el permiso Acceso a Uso: sin él
      * devuelve una lista vacía, porque Android no deja saber qué apps están en memoria ni cuánta RAM usan.
      */
-    fun getRecentlyUsedApps(limit: Int = 12): List<RecentAppItem> {
+    override fun getRecentlyUsedApps(limit: Int): List<RecentAppItem> {
         if (!hasUsageStatsPermission()) {
             return emptyList()
         }

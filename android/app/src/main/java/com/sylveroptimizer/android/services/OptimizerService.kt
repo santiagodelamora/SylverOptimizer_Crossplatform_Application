@@ -37,7 +37,7 @@ data class DiskCacheCleanResult(
     val summaryMessage: String
 )
 
-class OptimizerService(private val context: Context) {
+class OptimizerService(private val context: Context) : RamOptimizer {
 
     private val activityManager =
         context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
@@ -46,7 +46,7 @@ class OptimizerService(private val context: Context) {
      * true si el sistema permite cerrar procesos en segundo plano de otras apps. Desde Android 14
      * (API 34), killBackgroundProcesses() solo afecta a la propia app, sin importar el targetSdk.
      */
-    val canCloseOtherApps: Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+    override val canCloseOtherApps: Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE
 
     private fun unsupportedResult() = RamOptimizationResult(
         success = false,
@@ -88,7 +88,7 @@ class OptimizerService(private val context: Context) {
      * Pide a Android que cierre los procesos en segundo plano de las apps no detenidas mediante
      * ActivityManager.killBackgroundProcesses() y mide cuánto subió la memoria disponible.
      */
-    suspend fun releaseRamWorkingSetsAsync(): RamOptimizationResult = withContext(Dispatchers.IO) {
+    override suspend fun releaseRamWorkingSetsAsync(): RamOptimizationResult = withContext(Dispatchers.IO) {
         if (!canCloseOtherApps) {
             return@withContext unsupportedResult()
         }
@@ -140,7 +140,7 @@ class OptimizerService(private val context: Context) {
      * Pide a Android que cierre los procesos en caché de las apps de usuario no detenidas y mide
      * cuánto subió la memoria disponible.
      */
-    suspend fun purgeRamStandbyCacheAsync(): RamOptimizationResult = withContext(Dispatchers.IO) {
+    override suspend fun purgeRamStandbyCacheAsync(): RamOptimizationResult = withContext(Dispatchers.IO) {
         if (!canCloseOtherApps) {
             return@withContext unsupportedResult()
         }
@@ -189,7 +189,7 @@ class OptimizerService(private val context: Context) {
      * Pide a Android que cierre los procesos en segundo plano de una app y mide cuánto subió la
      * memoria disponible. Devuelve false solo si la solicitud no se pudo enviar.
      */
-    suspend fun trimSingleProcess(
+    override suspend fun trimSingleProcess(
         packageName: String,
         appName: String
     ): Triple<Boolean, Double, String> = withContext(Dispatchers.IO) {
@@ -231,7 +231,7 @@ class OptimizerService(private val context: Context) {
     /**
      * Mide la caché de SylverOptimizer (interna y externa).
      */
-    suspend fun scanAppCacheAsync(): DiskCacheScanResult = withContext(Dispatchers.IO) {
+    override suspend fun scanAppCacheAsync(): DiskCacheScanResult = withContext(Dispatchers.IO) {
         var count = 0
         var totalBytes = 0L
 
@@ -278,7 +278,7 @@ class OptimizerService(private val context: Context) {
     /**
      * Borra la caché de SylverOptimizer (interna y externa).
      */
-    suspend fun cleanAppCacheAsync(): DiskCacheCleanResult = withContext(Dispatchers.IO) {
+    override suspend fun cleanAppCacheAsync(): DiskCacheCleanResult = withContext(Dispatchers.IO) {
         var deleted = 0
         var skipped = 0
         var freedBytes = 0L

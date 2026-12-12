@@ -43,11 +43,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableDoubleStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,27 +60,12 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.repeatOnLifecycle
-import com.sylveroptimizer.android.services.AppSettingsService
-import com.sylveroptimizer.android.services.AutoOptimizePolicy
 import com.sylveroptimizer.android.services.ColorThemeDefinition
-import com.sylveroptimizer.android.services.OptimizerService
 import com.sylveroptimizer.android.services.RecentAppItem
 import com.sylveroptimizer.android.services.SystemMetricsSnapshot
 import com.sylveroptimizer.android.services.SystemMonitorService
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
-
-private const val HISTORY_MAX_POINTS = 60
-
-/** Cada cuánto se refresca la lista de apps desde el ciclo de telemetría. */
-private const val APP_LIST_REFRESH_INTERVAL_MS = 30_000L
 
 /** Tiempo desde el último uso de una app: "ahora", "hace 5 min" o "hace 3 h". */
 private fun formatLastUsed(lastUsedMs: Long): String {
@@ -102,68 +84,21 @@ private fun formatBatteryTemperature(celsius: Double?): String {
 
 @Composable
 fun SylverOptimizerScreen(
+    viewModel: SylverOptimizerViewModel,
     lifecycle: Lifecycle,
-    settingsService: AppSettingsService,
-    monitorService: SystemMonitorService,
-    optimizerService: OptimizerService,
     onThemeChanged: (ColorThemeDefinition) -> Unit
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
 
-    // Android 14+ no permite cerrar procesos de otras apps: esas acciones se ocultan
-    val canCloseOtherApps = optimizerService.canCloseOtherApps
-
-    var currentSettings by remember { mutableStateOf(settingsService.current) }
-    var activeTheme by remember { mutableStateOf(settingsService.getThemeById(currentSettings.themeId)) }
+    // El estado y la lógica viven en el ViewModel; aquí solo se muestran
+    val canCloseOtherApps = viewModel.canCloseOtherApps
+    val currentSettings = viewModel.currentSettings
+    val activeTheme = viewModel.activeTheme
+    val snapshot = viewModel.snapshot
     var showSettingsView by remember { mutableStateOf(false) }
     var showCpuInfoDialog by remember { mutableStateOf(false) }
 
-    // Primera lectura real y síncrona, para no mostrar valores inventados al abrir la app
-    var snapshot by remember { mutableStateOf(monitorService.getMetricsSnapshot()) }
-    val ramHistory = remember { mutableStateListOf<Double>().apply { repeat(HISTORY_MAX_POINTS) { add(0.0) } } }
-    val cpuHistory = remember { mutableStateListOf<Double>().apply { repeat(HISTORY_MAX_POINTS) { add(0.0) } } }
-    val activityLog = remember { mutableStateListOf<String>() }
-    val topProcesses = remember { mutableStateListOf<RecentAppItem>() }
-
-    var sessionFreedRamMb by remember { mutableDoubleStateOf(0.0) }
-    var sessionCleanedCacheMb by remember { mutableDoubleStateOf(0.0) }
-    var diskCacheSizeText by remember { mutableStateOf("Calculando...") }
-    var lastActionBannerText by remember {
-        mutableStateOf(
-            if (canCloseOtherApps) {
-                "Listo para liberar memoria RAM en 2º plano, purgar apps en espera y limpiar la caché de la app."
-            } else {
-                "Listo para monitorear la memoria y la CPU. Para liberar espacio, usa el gestor de almacenamiento de Android."
-            }
-        )
-    }
-    var isBusyOptimizing by remember { mutableStateOf(false) }
-    var hasUsageAccess by remember { mutableStateOf(monitorService.hasUsageStatsPermission()) }
-    val autoOptimizePolicy = remember { AutoOptimizePolicy() }
-
-    fun addLog(message: String) {
-        val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-        activityLog.add(0, "[$time] $message")
-        while (activityLog.size > 100) {
-            activityLog.removeAt(activityLog.lastIndex)
-        }
-    }
-
-    fun formatSessionCounter(mb: Double): String {
-        return if (mb >= 1024.0) {
-            String.format(Locale.US, "%.2f GB", mb / 1024.0)
-        } else {
-            String.format(Locale.US, "%.1f MB", mb)
-        }
-    }
-
-    suspend fun refreshProcessesList() {
-        hasUsageAccess = monitorService.hasUsageStatsPermission()
-        val list = withContext(Dispatchers.IO) { monitorService.getRecentlyUsedApps(12) }
-        topProcesses.clear()
-        topProcesses.addAll(list)
-    }
+    // Abrir pantallas del sistema necesita un Context de UI: se hace aquí y se registra en el log
 
     // Gestor de almacenamiento del sistema: el único que puede liberar caché de otras apps
     fun openStorageManager() {
@@ -174,27 +109,40 @@ fun SylverOptimizerScreen(
         for (intent in intents) {
             try {
                 context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                addLog("Abriendo el gestor de almacenamiento de Android.")
+                viewModel.addLog("Abriendo el gestor de almacenamiento de Android.")
                 return
             } catch (_: Exception) {
                 // Algunos fabricantes no implementan ACTION_MANAGE_STORAGE: se prueba la siguiente
             }
         }
-        addLog("No se pudo abrir el gestor de almacenamiento de Android.")
+        viewModel.addLog("No se pudo abrir el gestor de almacenamiento de Android.")
     }
 
-    suspend fun executeReleaseRam() {
-        if (isBusyOptimizing) return
-        isBusyOptimizing = true
+    // La lista se refresca en ON_RESUME: si el usuario fuerza la detención, la app sale de ella
+    fun openAppSettings(item: RecentAppItem) {
         try {
-            val result = optimizerService.releaseRamWorkingSetsAsync()
-            sessionFreedRamMb += result.freedRamMb
-            lastActionBannerText = "✅ ${result.summaryMessage}"
-            addLog(result.summaryMessage)
-            snapshot = monitorService.getMetricsSnapshotAsync()
-            refreshProcessesList()
-        } finally {
-            isBusyOptimizing = false
+            context.startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", item.packageName, null)
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+            viewModel.addLog("Abriendo Ajustes de '${item.appName}' para forzar su detención.")
+        } catch (_: Exception) {
+            viewModel.addLog("No se pudieron abrir los Ajustes de '${item.appName}'.")
+        }
+    }
+
+    fun openUsageAccessSettings() {
+        try {
+            context.startActivity(
+                Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+        } catch (_: Exception) {
         }
     }
 
@@ -202,116 +150,22 @@ fun SylverOptimizerScreen(
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                val updatedAccess = monitorService.hasUsageStatsPermission()
-                if (updatedAccess != hasUsageAccess) {
-                    hasUsageAccess = updatedAccess
-                    addLog(
-                        if (updatedAccess) {
-                            "Permiso de Acceso a Uso concedido: lista de apps usadas recientemente activada."
-                        } else {
-                            "Permiso de Acceso a Uso desactivado: la lista de apps usadas recientemente queda vacía."
-                        }
-                    )
-                }
-                scope.launch { refreshProcessesList() }
+                viewModel.onResume()
             }
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
 
-    // Inicialización al arrancar la aplicación
-    LaunchedEffect(Unit) {
+    // Colores de las barras del sistema según el tema activo
+    LaunchedEffect(activeTheme) {
         onThemeChanged(activeTheme)
-        addLog("SylverOptimizer iniciado en Android. Monitoreando RAM (/proc/meminfo) y frecuencias de CPU.")
-        if (hasUsageAccess) {
-            addLog("Permiso de Acceso a Uso activo: lista de apps usadas recientemente habilitada.")
-        } else {
-            addLog("Sin permiso de Acceso a Uso: concédelo arriba a la derecha para ver las apps usadas recientemente.")
-        }
-        if (!canCloseOtherApps) {
-            addLog("Android 14 o superior: liberar RAM de otras apps no está disponible; el sistema administra los procesos en 2º plano.")
-        }
-        if (!monitorService.cpuFrequencyReadable) {
-            addLog("Este dispositivo no permite leer la frecuencia de la CPU (cpufreq en sysfs): se muestra N/D.")
-        }
-        refreshProcessesList()
-        val initialScan = optimizerService.scanAppCacheAsync()
-        diskCacheSizeText = String.format(Locale.US, "%.2f MB", initialScan.totalSizeMb)
     }
 
-    // Al activar Auto-RAM se parte de cero (sin esperas acumuladas)
-    LaunchedEffect(currentSettings.autoOptimizeEnabled) {
-        if (currentSettings.autoOptimizeEnabled) {
-            autoOptimizePolicy.reset()
-        }
-    }
-
-    // Bucle de telemetría en tiempo real (en Dispatchers.IO y pausado automáticamente en segundo plano)
-    LaunchedEffect(lifecycle, currentSettings.telemetryIntervalMs) {
+    // Bucle de telemetría en tiempo real, pausado automáticamente en segundo plano
+    LaunchedEffect(lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            // La lista ya se carga al iniciar y en ON_RESUME: aquí solo se refresca cada tanto
-            var lastListRefreshMs = System.currentTimeMillis()
-
-            while (isActive) {
-                val snap = monitorService.getMetricsSnapshotAsync()
-                snapshot = snap
-
-                if (ramHistory.size >= HISTORY_MAX_POINTS) ramHistory.removeAt(0)
-                ramHistory.add(snap.ramUsagePercent)
-
-                snap.cpuFrequencyPercent?.let { frequency ->
-                    if (cpuHistory.size >= HISTORY_MAX_POINTS) cpuHistory.removeAt(0)
-                    cpuHistory.add(frequency)
-                }
-
-                val nowMs = System.currentTimeMillis()
-                if (nowMs - lastListRefreshMs >= APP_LIST_REFRESH_INTERVAL_MS && !isBusyOptimizing) {
-                    lastListRefreshMs = nowMs
-                    refreshProcessesList()
-                }
-
-                // Auto-optimización; la política evita pedir cierres en bucle (histéresis y espera creciente)
-                val threshold = currentSettings.autoOptimizeThresholdPercent
-                if (canCloseOtherApps &&
-                    currentSettings.autoOptimizeEnabled &&
-                    !isBusyOptimizing &&
-                    autoOptimizePolicy.shouldTrim(snap.ramUsagePercent, threshold, nowMs)
-                ) {
-                    addLog(
-                        String.format(
-                            Locale.US,
-                            "[Auto-Optimización] Uso de RAM alto (%.1f%% >= %d%%). Liberando procesos en 2º plano...",
-                            snap.ramUsagePercent,
-                            threshold
-                        )
-                    )
-                    executeReleaseRam()
-
-                    // executeReleaseRam deja en snapshot la lectura tomada después de la solicitud
-                    val ramAfter = snapshot.ramUsagePercent
-                    val waitIncreased = autoOptimizePolicy.recordTrim(ramAfter, threshold, nowMs)
-                    val rearmBelow = threshold - AutoOptimizePolicy.REARM_MARGIN_PERCENT
-                    if (ramAfter >= rearmBelow) {
-                        addLog(
-                            String.format(
-                                Locale.US,
-                                "[Auto-Optimización] La RAM sigue en %.1f%%: no se volverá a pedir el cierre hasta que baje del %.0f%%.",
-                                ramAfter,
-                                rearmBelow
-                            )
-                        )
-                    }
-                    if (waitIncreased) {
-                        addLog(
-                            "[Auto-Optimización] La solicitud no bajó la RAM de forma duradera: la espera mínima sube a " +
-                                "${autoOptimizePolicy.cooldownMs / 60_000L} min."
-                        )
-                    }
-                }
-
-                delay(currentSettings.telemetryIntervalMs.toLong())
-            }
+            viewModel.runTelemetry()
         }
     }
 
@@ -380,29 +234,20 @@ fun SylverOptimizerScreen(
 
                 // Botón de permiso de Acceso a Uso
                 OutlinedButton(
-                    onClick = {
-                        try {
-                            context.startActivity(
-                                Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
-                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                }
-                            )
-                        } catch (_: Exception) {
-                        }
-                    },
+                    onClick = { openUsageAccessSettings() },
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                     shape = RoundedCornerShape(8.dp),
                     border = BorderStroke(
                         1.dp,
-                        if (hasUsageAccess) activeTheme.accentPrimary else activeTheme.secondaryButtonBorder
+                        if (viewModel.hasUsageAccess) activeTheme.accentPrimary else activeTheme.secondaryButtonBorder
                     ),
                     colors = ButtonDefaults.outlinedButtonColors(
                         containerColor = activeTheme.secondaryButtonBg,
-                        contentColor = if (hasUsageAccess) activeTheme.accentPrimary else activeTheme.textPrimary
+                        contentColor = if (viewModel.hasUsageAccess) activeTheme.accentPrimary else activeTheme.textPrimary
                     )
                 ) {
                     Text(
-                        text = if (hasUsageAccess) "⚡ Uso Activo" else "🛡️ Acceso a Uso",
+                        text = if (viewModel.hasUsageAccess) "⚡ Uso Activo" else "🛡️ Acceso a Uso",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -466,19 +311,7 @@ fun SylverOptimizerScreen(
                             .clip(RoundedCornerShape(8.dp))
                             .background(activeTheme.cardBg)
                             .border(1.dp, activeTheme.cardBorder, RoundedCornerShape(8.dp))
-                            .clickable {
-                                val next = !currentSettings.autoOptimizeEnabled
-                                val updated = currentSettings.copy(autoOptimizeEnabled = next)
-                                settingsService.saveSettings(updated)
-                                currentSettings = settingsService.current
-                                addLog(
-                                    if (next) {
-                                        "[Configuración] Auto-optimización de RAM activada (>${currentSettings.autoOptimizeThresholdPercent}%)."
-                                    } else {
-                                        "[Configuración] Auto-optimización de RAM desactivada."
-                                    }
-                                )
-                            }
+                            .clickable { viewModel.toggleAutoOptimize() }
                             .padding(horizontal = 8.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -510,187 +343,46 @@ fun SylverOptimizerScreen(
         if (!showSettingsView) {
             DashboardContent(
                 snapshot = snapshot,
-                ramHistory = ramHistory,
-                cpuHistory = cpuHistory,
-                topProcesses = topProcesses,
-                activityLog = activityLog,
-                sessionFreedRamText = formatSessionCounter(sessionFreedRamMb),
-                sessionCleanedCacheText = formatSessionCounter(sessionCleanedCacheMb),
-                diskCacheSizeText = diskCacheSizeText,
-                lastActionBannerText = lastActionBannerText,
-                isBusyOptimizing = isBusyOptimizing,
+                ramHistory = viewModel.ramHistory,
+                cpuHistory = viewModel.cpuHistory,
+                topProcesses = viewModel.recentApps,
+                activityLog = viewModel.activityLog,
+                sessionFreedRamText = formatSessionCounter(viewModel.sessionFreedRamMb),
+                sessionCleanedCacheText = formatSessionCounter(viewModel.sessionCleanedCacheMb),
+                diskCacheSizeText = viewModel.diskCacheSizeText,
+                lastActionBannerText = viewModel.lastActionBannerText,
+                isBusyOptimizing = viewModel.isBusy,
                 canCloseOtherApps = canCloseOtherApps,
-                hasUsageAccess = hasUsageAccess,
-                cpuFrequencyReadable = monitorService.cpuFrequencyReadable,
-                logicalCores = monitorService.logicalCores,
+                hasUsageAccess = viewModel.hasUsageAccess,
+                cpuFrequencyReadable = viewModel.cpuFrequencyReadable,
+                logicalCores = viewModel.logicalCores,
                 theme = activeTheme,
                 bannerGradient = bannerGradient,
                 onShowCpuInfo = { showCpuInfoDialog = true },
                 onOneClickOptimize = {
-                    if (isBusyOptimizing) return@DashboardContent
-                    if (!canCloseOtherApps) {
-                        openStorageManager()
-                        return@DashboardContent
-                    }
-                    scope.launch {
-                        isBusyOptimizing = true
-                        try {
-                            addLog("=== Iniciando Optimización Integral 1-Clic ===")
-
-                            val ramRes = optimizerService.releaseRamWorkingSetsAsync()
-                            var totalRamGain = ramRes.freedRamMb
-                            addLog(ramRes.summaryMessage)
-
-                            if (currentSettings.purgeCachedAppsOnOneClick) {
-                                val standbyRes = optimizerService.purgeRamStandbyCacheAsync()
-                                totalRamGain += standbyRes.freedRamMb
-                                addLog(standbyRes.summaryMessage)
-                            }
-                            sessionFreedRamMb += totalRamGain
-
-                            val diskRes = optimizerService.cleanAppCacheAsync()
-                            sessionCleanedCacheMb += diskRes.freedDiskMb
-                            addLog(diskRes.summaryMessage)
-
-                            snapshot = monitorService.getMetricsSnapshotAsync()
-                            refreshProcessesList()
-
-                            val postScan = optimizerService.scanAppCacheAsync()
-                            diskCacheSizeText = String.format(Locale.US, "%.2f MB", postScan.totalSizeMb)
-
-                            lastActionBannerText = String.format(
-                                Locale.US,
-                                "✅ Optimización completada: memoria disponible +%.1f MB y %.2f MB de caché de la app eliminados.",
-                                totalRamGain,
-                                diskRes.freedDiskMb
-                            )
-                            addLog("=== Optimización Integral 1-Clic finalizada con éxito ===")
-                        } finally {
-                            isBusyOptimizing = false
-                        }
-                    }
+                    // En Android 14+ lo útil es el gestor de almacenamiento del sistema
+                    if (canCloseOtherApps) viewModel.oneClickOptimize() else openStorageManager()
                 },
-                onReleaseRam = {
-                    scope.launch { executeReleaseRam() }
-                },
-                onPurgeStandby = {
-                    if (isBusyOptimizing) return@DashboardContent
-                    scope.launch {
-                        isBusyOptimizing = true
-                        try {
-                            val res = optimizerService.purgeRamStandbyCacheAsync()
-                            sessionFreedRamMb += res.freedRamMb
-                            lastActionBannerText = "✅ ${res.summaryMessage}"
-                            addLog(res.summaryMessage)
-                            snapshot = monitorService.getMetricsSnapshotAsync()
-                            refreshProcessesList()
-                        } finally {
-                            isBusyOptimizing = false
-                        }
-                    }
-                },
-                onScanDiskCache = {
-                    if (isBusyOptimizing) return@DashboardContent
-                    scope.launch {
-                        isBusyOptimizing = true
-                        try {
-                            diskCacheSizeText = "Escaneando..."
-                            val scan = optimizerService.scanAppCacheAsync()
-                            diskCacheSizeText = String.format(Locale.US, "%.2f MB", scan.totalSizeMb)
-                            lastActionBannerText = "🔍 ${scan.detailsMessage}"
-                            addLog(scan.detailsMessage)
-                        } finally {
-                            isBusyOptimizing = false
-                        }
-                    }
-                },
-                onCleanDiskCache = {
-                    if (isBusyOptimizing) return@DashboardContent
-                    scope.launch {
-                        isBusyOptimizing = true
-                        try {
-                            val clean = optimizerService.cleanAppCacheAsync()
-                            sessionCleanedCacheMb += clean.freedDiskMb
-                            lastActionBannerText = "✅ ${clean.summaryMessage}"
-                            addLog(clean.summaryMessage)
-
-                            val scanAfter = optimizerService.scanAppCacheAsync()
-                            diskCacheSizeText = String.format(Locale.US, "%.2f MB", scanAfter.totalSizeMb)
-                        } finally {
-                            isBusyOptimizing = false
-                        }
-                    }
-                },
+                onReleaseRam = viewModel::releaseRam,
+                onPurgeStandby = viewModel::purgeCachedApps,
+                onScanDiskCache = viewModel::scanAppCache,
+                onCleanDiskCache = viewModel::cleanAppCache,
                 onOpenStorageManager = { openStorageManager() },
-                onTrimSingleProcess = { item ->
-                    scope.launch {
-                        val (ok, freedMb, msg) = optimizerService.trimSingleProcess(item.packageName, item.appName)
-                        if (ok && freedMb > 0) {
-                            sessionFreedRamMb += freedMb
-                        }
-                        lastActionBannerText = if (ok) "✅ $msg" else "ℹ️ $msg"
-                        addLog(msg)
-                        snapshot = monitorService.getMetricsSnapshotAsync()
-                        refreshProcessesList()
-                    }
-                },
-                onOpenAppSettings = { item ->
-                    // La lista se refresca en ON_RESUME: si el usuario fuerza la detención, la app sale de ella
-                    try {
-                        context.startActivity(
-                            Intent(
-                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                Uri.fromParts("package", item.packageName, null)
-                            ).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                        )
-                        addLog("Abriendo Ajustes de '${item.appName}' para forzar su detención.")
-                    } catch (_: Exception) {
-                        addLog("No se pudieron abrir los Ajustes de '${item.appName}'.")
-                    }
-                },
-                onRefreshProcesses = {
-                    scope.launch {
-                        refreshProcessesList()
-                        addLog("Lista de apps usadas recientemente actualizada.")
-                    }
-                },
-                onClearLog = {
-                    activityLog.clear()
-                    addLog("Registro de eventos limpiado.")
-                }
+                onTrimSingleProcess = viewModel::trimApp,
+                onOpenAppSettings = { item -> openAppSettings(item) },
+                onRefreshProcesses = viewModel::refreshRecentAppsFromUser,
+                onClearLog = viewModel::clearLog
             )
         } else {
             SettingsContent(
-                themes = settingsService.themes,
+                themes = viewModel.themes,
                 activeTheme = activeTheme,
                 currentSettings = currentSettings,
                 canCloseOtherApps = canCloseOtherApps,
                 bannerGradient = bannerGradient,
-                onSelectTheme = { themeId ->
-                    val newTheme = settingsService.getThemeById(themeId)
-                    activeTheme = newTheme
-                    val updated = currentSettings.copy(themeId = newTheme.id)
-                    settingsService.saveSettings(updated)
-                    currentSettings = settingsService.current
-                    onThemeChanged(newTheme)
-                },
-                onUpdateSettings = { updated, logMessage ->
-                    settingsService.saveSettings(updated)
-                    currentSettings = settingsService.current
-                    if (logMessage != null) {
-                        addLog(logMessage)
-                    }
-                },
-                onResetDefaults = {
-                    val defaults = settingsService.resetToDefaults()
-                    currentSettings = defaults
-                    val defTheme = settingsService.getThemeById(defaults.themeId)
-                    activeTheme = defTheme
-                    onThemeChanged(defTheme)
-                    addLog("[Configuración] Se han restaurado los ajustes predeterminados.")
-                },
+                onSelectTheme = viewModel::selectTheme,
+                onUpdateSettings = viewModel::updateSettings,
+                onResetDefaults = viewModel::resetDefaults,
                 onBackToDashboard = { showSettingsView = false }
             )
         }
@@ -712,14 +404,14 @@ fun SylverOptimizerScreen(
             text = {
                 Column {
                     Text(
-                        text = monitorService.cpuModelName,
+                        text = viewModel.cpuModelName,
                         color = activeTheme.textPrimary,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "${monitorService.logicalCores} Núcleos Lógicos • Arquitectura ${monitorService.deviceArchitecture}",
+                        text = "${viewModel.logicalCores} Núcleos Lógicos • Arquitectura ${viewModel.deviceArchitecture}",
                         color = activeTheme.accentSecondary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold

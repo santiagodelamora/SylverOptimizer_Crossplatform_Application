@@ -42,23 +42,23 @@ data class ColorThemeDefinition(
     val bannerBorder: Color
 )
 
-class AppSettingsService(context: Context) {
+class AppSettingsService(context: Context) : SettingsStore {
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    val themes: List<ColorThemeDefinition> = buildThemes()
+    override val themes: List<ColorThemeDefinition> = buildThemes()
 
-    var current: AppSettingsData = loadSettings()
+    override var current: AppSettingsData = loadSettings()
         private set
 
-    fun getThemeById(id: String?): ColorThemeDefinition {
+    override fun getThemeById(id: String?): ColorThemeDefinition {
         if (!id.isNullOrBlank()) {
             themes.firstOrNull { it.id.equals(id, ignoreCase = true) }?.let { return it }
         }
         return themes.first()
     }
 
-    fun saveSettings(updated: AppSettingsData = current) {
+    override fun saveSettings(updated: AppSettingsData) {
         current = updated.copy(
             autoOptimizeThresholdPercent = updated.autoOptimizeThresholdPercent.coerceIn(65, 95),
             telemetryIntervalMs = if (updated.telemetryIntervalMs in listOf(500, 1000, 2000)) {
@@ -77,7 +77,7 @@ class AppSettingsService(context: Context) {
             .apply()
     }
 
-    fun resetToDefaults(): AppSettingsData {
+    override fun resetToDefaults(): AppSettingsData {
         val defaults = AppSettingsData()
         saveSettings(defaults)
         return current
