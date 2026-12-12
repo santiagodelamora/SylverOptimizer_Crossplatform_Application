@@ -30,7 +30,7 @@ public partial class MainWindow : Window
     private int _tickCount;
     private bool _isBusyOptimizing;
     private bool _isSyncingSettingsUi;
-    private DateTime _lastAutoOptimizeUtc = DateTime.MinValue;
+    private readonly AutoOptimizePolicy _autoOptimizePolicy = new();
 
     private SolidColorBrush _currentAccentPrimaryBrush = new(Color.FromRgb(0x00, 0xE6, 0x76));
     private SolidColorBrush _currentAccentSecondaryBrush = new(Color.FromRgb(0x00, 0xB0, 0xFF));
@@ -341,6 +341,10 @@ public partial class MainWindow : Window
             SettingsAutoOptimizeCheckBox.IsChecked = enabled;
             _settingsService.Current.AutoOptimizeEnabled = enabled;
             _settingsService.SaveSettings();
+            if (enabled)
+            {
+                _autoOptimizePolicy.Reset();
+            }
 
             AddLog(enabled
                 ? $"[Configuración] Auto-optimización de RAM activada (umbral >{_settingsService.Current.AutoOptimizeThresholdPercent}%)."
@@ -366,6 +370,10 @@ public partial class MainWindow : Window
             AutoOptimizeCheckBox.IsChecked = enabled;
             _settingsService.Current.AutoOptimizeEnabled = enabled;
             _settingsService.SaveSettings();
+            if (enabled)
+            {
+                _autoOptimizePolicy.Reset();
+            }
 
             AddLog(enabled
                 ? $"[Configuración] Auto-optimización de RAM activada (umbral >{_settingsService.Current.AutoOptimizeThresholdPercent}%)."
@@ -482,16 +490,34 @@ public partial class MainWindow : Window
 
         int threshold = _settingsService.Current.AutoOptimizeThresholdPercent;
 
-        // Auto-optimización inteligente si supera el umbral configurado y tiene cooldown de 60s
+        // Auto-optimización si supera el umbral; la política evita recortes en bucle (histéresis y espera creciente)
         if (AutoOptimizeCheckBox.IsChecked == true &&
             !_isBusyOptimizing &&
-            snapshot.RamUsagePercent >= threshold &&
-            (DateTime.UtcNow - _lastAutoOptimizeUtc).TotalSeconds >= 60)
+            _autoOptimizePolicy.ShouldTrim(snapshot.RamUsagePercent, threshold, DateTime.UtcNow))
         {
-            _lastAutoOptimizeUtc = DateTime.UtcNow;
+            DateTime trimStartUtc = DateTime.UtcNow;
             AddLog($"[Auto-Optimización] Uso de RAM alto ({snapshot.RamUsagePercent:N1}% >= {threshold}%). Liberando Working Sets inactivos...");
-            await ExecuteReleaseRamAsync();
+            var after = await ExecuteReleaseRamAsync();
+
+            bool waitIncreased = _autoOptimizePolicy.RecordTrim(after.RamUsagePercent, threshold, trimStartUtc);
+            double rearmBelow = threshold - AutoOptimizePolicy.RearmMarginPercent;
+            if (after.RamUsagePercent >= rearmBelow)
+            {
+                AddLog($"[Auto-Optimización] La RAM sigue en {after.RamUsagePercent:N1}%: no se volverá a recortar hasta que baje del {rearmBelow:N0}%.");
+            }
+
+            if (waitIncreased)
+            {
+                AddLog($"[Auto-Optimización] El recorte no bajó la RAM de forma duradera: la espera mínima entre recortes sube a {FormatCooldown(_autoOptimizePolicy.Cooldown)}.");
+            }
         }
+    }
+
+    private static string FormatCooldown(TimeSpan cooldown)
+    {
+        return cooldown.TotalMinutes >= 1
+            ? $"{cooldown.TotalMinutes:N0} min"
+            : $"{cooldown.TotalSeconds:N0} s";
     }
 
     private SystemMetricsSnapshot UpdateTelemetryUi()
@@ -758,7 +784,10 @@ public partial class MainWindow : Window
         await ExecuteReleaseRamAsync();
     }
 
-    private async Task ExecuteReleaseRamAsync()
+    /// <summary>
+    /// Libera los working sets y devuelve la lectura de telemetría tomada justo después.
+    /// </summary>
+    private async Task<SystemMetricsSnapshot> ExecuteReleaseRamAsync()
     {
         SetButtonsEnabled(false);
         try
@@ -770,8 +799,9 @@ public partial class MainWindow : Window
             LastActionBannerText.Text = $"✅ {result.SummaryMessage}";
             AddLog(result.SummaryMessage);
 
-            UpdateTelemetryUi();
+            var snapshotAfter = UpdateTelemetryUi();
             await RefreshTopProcessesAsync();
+            return snapshotAfter;
         }
         finally
         {

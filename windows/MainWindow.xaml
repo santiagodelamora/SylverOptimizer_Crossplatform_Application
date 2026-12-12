@@ -984,7 +984,7 @@
                                               Checked="SettingsAutoOptimizeCheckBox_Changed"
                                               Unchecked="SettingsAutoOptimizeCheckBox_Changed"
                                               Content="Liberar RAM automáticamente cuando supere el umbral"/>
-                                    <TextBlock Text="Recorta los Working Sets inactivos en segundo plano (con enfriamiento de 60s) para evitar saturación de memoria."
+                                    <TextBlock Text="Recorta los Working Sets cuando la RAM supera el umbral. Tras un recorte espera a que la RAM baje 5 puntos por debajo del umbral, y si el recorte no la baja de forma duradera alarga la espera entre recortes (de 60 s hasta 30 min)."
                                                FontSize="11.5"
                                                Foreground="{DynamicResource TextSecondaryBrush}"
                                                TextWrapping="Wrap"
