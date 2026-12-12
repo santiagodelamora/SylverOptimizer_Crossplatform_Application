@@ -424,7 +424,7 @@
                                     x:Name="PurgeStandbyButton"
                                     Style="{StaticResource SecondaryActionButton}"
                                     Click="PurgeStandbyButton_Click"
-                                    ToolTip="Vacía la lista de espera (Standby List) del kernel de Windows 11 mediante NtSetSystemInformation."
+                                    ToolTip="Vacía la lista de espera (Standby List) del kernel mediante NtSetSystemInformation. Es la caché de disco de Windows: vaciarla obliga a releer datos del disco y suele hacer más lentas las apps."
                                     Content="⚡ Purgar Caché RAM (Standby)"/>
                         </Grid>
                     </Grid>
@@ -1039,7 +1039,7 @@
                                               Checked="CleaningOptionsCheckBox_Changed"
                                               Unchecked="CleaningOptionsCheckBox_Changed"
                                               Content="Purgar Standby List al usar 'Optimizar Todo (1-Clic)'"/>
-                                    <TextBlock Text="Vacía también la caché en espera del kernel cuando la app se ejecuta con permisos de Administrador."
+                                    <TextBlock Text="Solo con permisos de Administrador. No recomendado: la Standby List es la caché de disco de Windows y ya cuenta como memoria disponible. Vaciarla obliga a las apps a releer sus datos del disco, lo que suele hacerlas más lentas."
                                                FontSize="11.5"
                                                Foreground="{DynamicResource TextSecondaryBrush}"
                                                TextWrapping="Wrap"

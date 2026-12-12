@@ -8,12 +8,22 @@ namespace SylverOptimizer.Services;
 
 public sealed class AppSettingsData
 {
+    /// <summary>
+    /// Versión del formato de ajustes. Vale 0 en archivos anteriores a que existiera, lo que permite
+    /// migrar valores predeterminados que cambiaron.
+    /// </summary>
+    public int SettingsVersion { get; set; }
+
     public string ThemeId { get; set; } = "EmeraldCyber";
     public bool AutoOptimizeEnabled { get; set; } = false;
     public int AutoOptimizeThresholdPercent { get; set; } = 85;
     public int TelemetryIntervalMs { get; set; } = 1000;
     public bool FlushDnsOnClean { get; set; } = true;
-    public bool PurgeStandbyOnOneClick { get; set; } = true;
+    /// <summary>
+    /// Desactivado por defecto: purgar la Standby List descarta la caché de disco de Windows y obliga
+    /// a las apps a releer sus datos del disco.
+    /// </summary>
+    public bool PurgeStandbyOnOneClick { get; set; } = false;
 }
 
 public sealed record ColorThemeDefinition(
@@ -88,6 +98,11 @@ public sealed class ThemeCardItem
 
 public sealed class AppSettingsService
 {
+    /// <summary>
+    /// Versión actual de los ajustes. 2: PurgeStandbyOnOneClick pasa a false por defecto.
+    /// </summary>
+    private const int CurrentSettingsVersion = 2;
+
     private readonly string _settingsFilePath;
     private readonly List<ColorThemeDefinition> _themes;
 
@@ -116,7 +131,11 @@ public sealed class AppSettingsService
         }
 
         _themes = BuildThemes();
-        Current = LoadSettings();
+        Current = LoadSettings(out bool migrated);
+        if (migrated)
+        {
+            SaveSettings();
+        }
     }
 
     public ColorThemeDefinition GetThemeById(string? id)
@@ -159,12 +178,19 @@ public sealed class AppSettingsService
 
     public void ResetToDefaults()
     {
-        Current = new AppSettingsData();
+        Current = CreateDefaults();
         SaveSettings();
     }
 
-    private AppSettingsData LoadSettings()
+    private static AppSettingsData CreateDefaults()
     {
+        return new AppSettingsData { SettingsVersion = CurrentSettingsVersion };
+    }
+
+    private AppSettingsData LoadSettings(out bool migrated)
+    {
+        migrated = false;
+
         try
         {
             if (File.Exists(_settingsFilePath))
@@ -179,6 +205,19 @@ public sealed class AppSettingsService
                         loaded.TelemetryIntervalMs = 1000;
                     }
 
+                    if (loaded.SettingsVersion < 2)
+                    {
+                        // Hasta la versión 1 la opción venía activada por defecto y se guardaba siempre:
+                        // se desactiva una vez; quien la quiera puede volver a activarla en Configuración
+                        loaded.PurgeStandbyOnOneClick = false;
+                    }
+
+                    if (loaded.SettingsVersion < CurrentSettingsVersion)
+                    {
+                        loaded.SettingsVersion = CurrentSettingsVersion;
+                        migrated = true;
+                    }
+
                     return loaded;
                 }
             }
@@ -188,7 +227,7 @@ public sealed class AppSettingsService
             // Fallback a configuración por defecto si el archivo está corrupto
         }
 
-        return new AppSettingsData();
+        return CreateDefaults();
     }
 
     private static Color Hex(string hex) => (Color)ColorConverter.ConvertFromString(hex);

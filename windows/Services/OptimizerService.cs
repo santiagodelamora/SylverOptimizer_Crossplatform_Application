@@ -147,7 +147,8 @@ public sealed class OptimizerService
     }
 
     /// <summary>
-    /// Libera la memoria RAM (Working Sets) de todos los procesos accesibles usando EmptyWorkingSet.
+    /// Libera la memoria RAM (Working Sets) de todos los procesos accesibles. Como Administrador lo
+    /// hace el kernel en una sola llamada; si no, se recorta cada proceso con EmptyWorkingSet.
     /// </summary>
     public Task<RamOptimizationResult> ReleaseRamWorkingSetsAsync()
     {
@@ -157,62 +158,13 @@ public sealed class OptimizerService
             int trimmedCount = 0;
             int skippedCount = 0;
             long measuredProcessReductionBytes = 0;
-            int currentPid = Environment.ProcessId;
 
-            Process[] processes = Process.GetProcesses();
-            foreach (var proc in processes)
+            // MemoryEmptyWorkingSets ya recorta todos los procesos: hacerlo además uno por uno
+            // repetía el mismo trabajo
+            bool trimmedByKernel = IsRunningAsAdmin && TryEmptyAllWorkingSetsViaKernel();
+            if (!trimmedByKernel)
             {
-                try
-                {
-                    if (proc.Id <= 4 || proc.Id == currentPid)
-                    {
-                        skippedCount++;
-                        continue;
-                    }
-
-                    long wsBefore = proc.WorkingSet64;
-                    bool ok = NativeMethods.EmptyWorkingSet(proc.Handle);
-                    if (ok)
-                    {
-                        trimmedCount++;
-                        try
-                        {
-                            proc.Refresh();
-                            long wsAfter = proc.WorkingSet64;
-                            if (wsBefore > wsAfter)
-                            {
-                                measuredProcessReductionBytes += (wsBefore - wsAfter);
-                            }
-                        }
-                        catch
-                        {
-                            // Ignorar si el proceso terminó durante la medición
-                        }
-                    }
-                    else
-                    {
-                        skippedCount++;
-                    }
-                }
-                catch
-                {
-                    skippedCount++;
-                }
-                finally
-                {
-                    proc.Dispose();
-                }
-            }
-
-            // Si tiene permisos de Administrador, ejecutar también el vaciado global del kernel
-            if (IsRunningAsAdmin)
-            {
-                EnablePrivilege(NativeMethods.SE_PROFILE_SINGLE_PROCESS_NAME);
-                int cmdEmptyWs = (int)NativeMethods.SYSTEM_MEMORY_LIST_COMMAND.MemoryEmptyWorkingSets;
-                NativeMethods.NtSetSystemInformation(
-                    NativeMethods.SystemMemoryListInformation,
-                    ref cmdEmptyWs,
-                    sizeof(int));
+                measuredProcessReductionBytes = TrimEachProcessWorkingSet(out trimmedCount, out skippedCount);
             }
 
             GC.Collect(2, GCCollectionMode.Forced, true, true);
@@ -225,7 +177,9 @@ public sealed class OptimizerService
             double processTrimmedMb = measuredProcessReductionBytes / (1024.0 * 1024.0);
             double effectiveFreedMb = Math.Max(netSystemFreedMb, processTrimmedMb * 0.75);
 
-            string summary = $"RAM liberada: {effectiveFreedMb:N1} MB ({trimmedCount} procesos optimizados, {skippedCount} protegidos del sistema omitidos).";
+            string summary = trimmedByKernel
+                ? $"RAM liberada: {effectiveFreedMb:N1} MB (el kernel recortó los working sets de todos los procesos)."
+                : $"RAM liberada: {effectiveFreedMb:N1} MB ({trimmedCount} procesos optimizados, {skippedCount} protegidos del sistema omitidos).";
 
             return new RamOptimizationResult(
                 Success: true,
@@ -236,6 +190,80 @@ public sealed class OptimizerService
                 StandbyPurgedKernel: false,
                 SummaryMessage: summary);
         });
+    }
+
+    /// <summary>
+    /// Pide al kernel que recorte los working sets de todos los procesos (MemoryEmptyWorkingSets).
+    /// Requiere permisos de Administrador; devuelve false si el kernel rechazó la llamada.
+    /// </summary>
+    private static bool TryEmptyAllWorkingSetsViaKernel()
+    {
+        EnablePrivilege(NativeMethods.SE_PROFILE_SINGLE_PROCESS_NAME);
+        int cmdEmptyWs = (int)NativeMethods.SYSTEM_MEMORY_LIST_COMMAND.MemoryEmptyWorkingSets;
+        uint status = NativeMethods.NtSetSystemInformation(
+            NativeMethods.SystemMemoryListInformation,
+            ref cmdEmptyWs,
+            sizeof(int));
+        return status == 0;
+    }
+
+    /// <summary>
+    /// Recorta con EmptyWorkingSet el working set de cada proceso accesible y devuelve cuántos bytes
+    /// bajaron en total. Se omiten el proceso Idle, System y esta app.
+    /// </summary>
+    private static long TrimEachProcessWorkingSet(out int trimmedCount, out int skippedCount)
+    {
+        trimmedCount = 0;
+        skippedCount = 0;
+        long reductionBytes = 0;
+        int currentPid = Environment.ProcessId;
+
+        Process[] processes = Process.GetProcesses();
+        foreach (var proc in processes)
+        {
+            try
+            {
+                if (proc.Id <= 4 || proc.Id == currentPid)
+                {
+                    skippedCount++;
+                    continue;
+                }
+
+                long wsBefore = proc.WorkingSet64;
+                bool ok = NativeMethods.EmptyWorkingSet(proc.Handle);
+                if (ok)
+                {
+                    trimmedCount++;
+                    try
+                    {
+                        proc.Refresh();
+                        long wsAfter = proc.WorkingSet64;
+                        if (wsBefore > wsAfter)
+                        {
+                            reductionBytes += (wsBefore - wsAfter);
+                        }
+                    }
+                    catch
+                    {
+                        // Ignorar si el proceso terminó durante la medición
+                    }
+                }
+                else
+                {
+                    skippedCount++;
+                }
+            }
+            catch
+            {
+                skippedCount++;
+            }
+            finally
+            {
+                proc.Dispose();
+            }
+        }
+
+        return reductionBytes;
     }
 
     /// <summary>
