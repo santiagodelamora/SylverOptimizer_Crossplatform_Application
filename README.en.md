@@ -52,7 +52,8 @@ dotnet run --configuration Release
 ### 📱 Native Mobile Version (`android/` — Android / Kotlin + Jetpack Compose)
 ```powershell
 cd android
-gradle assembleRelease
+.\gradlew.bat assembleDebug     # Test APK (signed with the local debug key)
+.\gradlew.bat assembleRelease   # Release APK: needs the keystore in environment variables; without it the APK is unsigned
 ```
 - The Android project resides in [`android/`](./android) and can be opened directly in **Android Studio** (JDK 17+, Android SDK 35).
 

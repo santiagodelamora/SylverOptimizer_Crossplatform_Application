@@ -46,10 +46,11 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup Gradle 8.10.2 / Configurar Gradle
+      - name: Setup Gradle / Configurar Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.10.2'
+          # La versión la fija el Gradle wrapper del repositorio; se valida que su jar sea el oficial
+          validate-wrappers: true
 
       - name: Prepare Release Keystore (Optional) / Preparar firma opcional
         env:
@@ -70,12 +71,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/preview"
           if [ -n "$ANDROID_KEYSTORE_PATH" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && \
              [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
-            gradle assembleRelease
+            ./gradlew assembleRelease
             cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/preview/SylverOptimizer_Android_preview_${GITHUB_SHA::7}.apk"
           else
             # Sin keystore (por ejemplo, PRs desde forks) el release sale sin firmar: se compila igual para
             # validarlo con R8, y el APK de prueba instalable es el de debug
-            gradle assembleRelease assembleDebug
+            ./gradlew assembleRelease assembleDebug
             cp app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/preview/SylverOptimizer_Android_preview_debug_${GITHUB_SHA::7}.apk"
           fi
 

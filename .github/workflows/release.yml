@@ -58,10 +58,11 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup Gradle 8.10.2 / Configurar Gradle
+      - name: Setup Gradle / Configurar Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.10.2'
+          # La versión la fija el Gradle wrapper del repositorio; se valida que su jar sea el oficial
+          validate-wrappers: true
 
       - name: Prepare Release Keystore (Required) / Preparar firma obligatoria
         env:
@@ -96,7 +97,7 @@ jobs:
           if [[ "$VERSION_TAG" != v* ]]; then
             VERSION_TAG="v1.1.0"
           fi
-          gradle assembleRelease
+          ./gradlew assembleRelease
           cp app/build/outputs/apk/release/app-release.apk "app/build/outputs/apk/release/SylverOptimizer_Android_${VERSION_TAG}.apk"
 
       - name: Verify APK Signature / Verificar firma del APK
