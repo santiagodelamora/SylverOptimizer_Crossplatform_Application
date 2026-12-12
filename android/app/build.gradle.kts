@@ -49,11 +49,13 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Usa Keystore de producción si está configurado en variables de entorno/Secrets, con respaldo a debug key
+            // Usa Keystore de producción si está configurado en variables de entorno/Secrets. Sin él, el APK
+            // de release sale sin firmar (app-release-unsigned.apk): nunca se firma con la debug key, porque
+            // cada máquina de CI genera una distinta y los usuarios no podrían actualizar encima.
             signingConfig = if (hasReleaseKeystore) {
                 signingConfigs.getByName("release")
             } else {
-                signingConfigs.getByName("debug")
+                null
             }
         }
     }

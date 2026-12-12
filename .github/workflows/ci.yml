@@ -60,19 +60,28 @@ jobs:
             echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release-keystore.jks" >> "$GITHUB_ENV"
           fi
 
-      - name: Build Release APK / Compilar APK en modo Release
+      - name: Build APKs / Compilar APKs
         working-directory: android
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          gradle assembleRelease
-          cp app/build/outputs/apk/release/app-release.apk "app/build/outputs/apk/release/SylverOptimizer_Android_preview_${GITHUB_SHA::7}.apk"
+          mkdir -p "$RUNNER_TEMP/preview"
+          if [ -n "$ANDROID_KEYSTORE_PATH" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && \
+             [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            gradle assembleRelease
+            cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/preview/SylverOptimizer_Android_preview_${GITHUB_SHA::7}.apk"
+          else
+            # Sin keystore (por ejemplo, PRs desde forks) el release sale sin firmar: se compila igual para
+            # validarlo con R8, y el APK de prueba instalable es el de debug
+            gradle assembleRelease assembleDebug
+            cp app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/preview/SylverOptimizer_Android_preview_debug_${GITHUB_SHA::7}.apk"
+          fi
 
       - name: Upload Android Preview APK / Subir APK de prueba
         uses: actions/upload-artifact@v4
         with:
           name: SylverOptimizer-Android-Preview-APK
-          path: android/app/build/outputs/apk/release/SylverOptimizer_Android_preview_*.apk
+          path: ${{ runner.temp }}/preview/*.apk
 
