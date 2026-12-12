@@ -583,7 +583,7 @@
                             </Border>
                             <Border Background="{DynamicResource SubCardBgBrush}" BorderBrush="{DynamicResource SubCardBorderBrush}" BorderThickness="1" CornerRadius="7" Padding="9,6" Margin="6,0,0,0">
                                 <StackPanel>
-                                    <TextBlock Text="Caché Temp/Pref." FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}"/>
+                                    <TextBlock Text="Caché Temporal" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}"/>
                                     <TextBlock x:Name="DiskCacheSizeText" Text="Calculando..." FontSize="13.5" FontWeight="Bold" Foreground="#FFB300"/>
                                 </StackPanel>
                             </Border>

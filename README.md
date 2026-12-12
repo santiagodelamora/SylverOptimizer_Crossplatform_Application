@@ -1,9 +1,11 @@
-# ⚡ SylverOptimizer — Optimización de RAM, Caché y CPU para Windows 11 & Android
+# ⚡ SylverOptimizer — Monitor de RAM y CPU con limpieza de temporales para Windows 11 & Android
 
 > 🌐 **Idioma / Language:** **🇪🇸 Español** | [🇺🇸 English](./README.en.md)  
 > 📖 **Documentación:** **[Manual de Usuario Detallado](./MANUAL_DE_USUARIO.md)** | **[Guía de Contribución](./CONTRIBUTING.md)**
 
-Suite de optimización y telemetría de hardware en tiempo real con versiones **100% nativas** para **Windows 10/11 (`C# / WPF / .NET 10`)** y **Android (`Kotlin / Jetpack Compose`)**, diseñada para monitorear memoria RAM y procesador, liberar procesos en segundo plano y limpiar cachés del sistema utilizando exclusivamente APIs oficiales de cada sistema operativo.
+Suite de telemetría de hardware en tiempo real con versiones **100% nativas** para **Windows 10/11 (`C# / WPF / .NET 10`)** y **Android (`Kotlin / Jetpack Compose`)**. Monitorea la memoria RAM y el procesador, permite liberar memoria de otros procesos donde el sistema lo permite y limpia archivos temporales, usando solo APIs oficiales de cada sistema operativo.
+
+> ℹ️ **Lo que conviene saber:** Windows y Android ya administran la memoria por su cuenta. La memoria "en caché" o "en espera" cuenta como disponible y se reutiliza cuando hace falta, así que liberarla rara vez acelera el equipo. Las cifras que muestra SylverOptimizer son mediciones reales; cuando algo no se puede medir, lo indica (por ejemplo, con `N/D`).
 
 ## 📦 Instalación Directa (Windows x64 & Android APK)
 
@@ -15,26 +17,26 @@ Puedes descargar e instalar ambas versiones directamente desde la sección ofici
 
 ## ✨ Características Principales
 
-- **Monitoreo en Tiempo Real (Sin sobrecarga):**
-  - Medidores circulares dinámicos e historial gráfico de 60 segundos para **Memoria RAM** y **Procesador (CPU / SoC)** en ambas plataformas.
-  - **En Windows:** Desglose de *En Uso*, *Disponible*, *Caché / Standby List* y *Commit (Paginación)*, más métricas de CPU vía `GetSystemTimes` (`kernel32.dll`), procesos, hilos y *handles*.
-  - **En Android:** Lectura nativa de `ActivityManager.MemoryInfo` y `/proc/meminfo` (*En Uso*, *Disponible*, *Caché Kernel* y *Swap / ZRAM*), frecuencias en vivo por núcleo de CPU, modelo del SoC y temperatura de batería (`BatteryManager`).
-- **Liberación Segura de RAM y Procesos en 2º Plano:**
-  - **En Windows (`EmptyWorkingSet`):** Recorta páginas inactivas del *Working Set* sin afectar procesos críticos protegidos por el kernel, globalmente o por proceso individual.
-  - **En Android (`killBackgroundProcesses`):** Detiene procesos inactivos y servicios en caché en segundo plano de forma global o por aplicación individual desde la lista de **Apps Activas** (con soporte opcional de permiso *Acceso a Uso* `PACKAGE_USAGE_STATS`).
-- **Purga de Caché de Memoria:**
-  - **En Windows (`NtSetSystemInformation`):** Vacía la *Standby List* y la *Modified Page List* del kernel de Windows 11 al ejecutarse como Administrador.
-  - **En Android:** Purga paquetes en espera (*Cached Background Apps*) y recolecta memoria inactiva del runtime.
-- **Limpiador de Caché del Sistema:**
-  - **En Windows:** Elimina archivos temporales huérfanos en `%TEMP%`, `C:\Windows\Temp`, `C:\Windows\Prefetch`, miniaturas inactivas (`thumbcache_*.db`) y vacía la caché DNS (`ipconfig /flushdns`).
-  - **En Android:** Escanea y limpia directorios de caché temporal y archivos residuales (`.tmp`, `.log`).
-- **Auto-Optimización Inteligente:**
-  - Modo opcional para liberar RAM automáticamente cuando el consumo supere el umbral configurable (**65% – 95%**, por defecto **85%**) con enfriamiento de 60 segundos.
-- **Sección de Configuración y 8 Temas de Color Personalizables:**
-  - Selector visual en tiempo real con **8 temas idénticos en Windows y Android**: *Esmeralda Cyber*, *Océano Ártico*, *Amatista Neón*, *Carmesí Gaming*, *Solar Dorado*, *Modo Claro Cristal*, *Gris Oscuro* y *Gris Claro*.
-  - Ajustes persistentes de frecuencia de telemetría (`0.5s`, `1.0s`, `2.0s`) guardados automáticamente en `%LocalAppData%\SylverOptimizer\settings.json` (Windows) y `SharedPreferences` (Android).
+- **Monitoreo en Tiempo Real:**
+  - Medidores circulares e historial gráfico de 60 segundos para **Memoria RAM** y **Procesador** en ambas plataformas.
+  - **En Windows:** desglose de *En Uso*, *Disponible*, *Caché / Standby* y *Commit (Paginación)*; uso de CPU vía `GetSystemTimes` (`kernel32.dll`), procesos, hilos y *handles*.
+  - **En Android:** lectura de `ActivityManager.MemoryInfo` y `/proc/meminfo` (*En Uso*, *Disponible*, *Caché Kernel* y *Swap / ZRAM*), núcleos, modelo del SoC y temperatura de la batería. El indicador del procesador es la **frecuencia media** de los núcleos respecto de su máximo, no el uso de CPU: desde Android 8 las apps no pueden leer el uso real. Si el dispositivo bloquea esa lectura, se muestra `N/D`.
+- **Liberación de RAM:**
+  - **En Windows:** recorta los *Working Sets* de los procesos con `EmptyWorkingSet`, o con una sola llamada al kernel (`MemoryEmptyWorkingSets`) cuando la app corre como Administrador; también por proceso individual. Informa cuánto subió la memoria disponible, medido antes y después. Las páginas recortadas vuelven a cargarse cuando el programa las necesita.
+  - **En Android 13 o anterior:** pide a Android que cierre procesos en segundo plano (`killBackgroundProcesses`), de forma global o por app, y muestra la memoria disponible ganada. Cerrar apps las obliga a arrancar desde cero, lo que suele gastar más CPU y batería.
+  - **En Android 14 o superior:** el sistema no permite que una app cierre procesos de otras. Esas acciones no aparecen; en su lugar, el botón **Ajustes** de cada app abre su página del sistema para forzar la detención a mano.
+- **Purga de la Standby List (solo Windows, Administrador):** vacía la caché en espera del kernel con `NtSetSystemInformation`. **No recomendado**: es la caché de disco de Windows y vaciarla obliga a releer datos del disco. Viene desactivada en el 1-Clic.
+- **Limpieza de Temporales:**
+  - **En Windows:** borra en `%TEMP%`, `C:\Windows\Temp` (requiere Administrador) y la caché de miniaturas (`thumbcache_*.db`) solo archivos **con más de 7 días**. Respeta los archivos en uso y de solo lectura, no entra en junctions ni symlinks y no toca `C:\Windows\Prefetch`. Opcionalmente vacía la caché DNS (`ipconfig /flushdns`).
+  - **En Android:** limpia solo la caché de SylverOptimizer (Android no permite borrar la de otras apps) y ofrece un botón al **gestor de almacenamiento de Android**, que sí puede liberar espacio del teléfono.
+- **Apps usadas recientemente (Android):** con el permiso *Acceso a Uso*, lista las apps usadas en las últimas 12 horas y cuánto hace de su último uso. Android no permite ver cuánta RAM usa cada app.
+- **Auto-Optimización:** libera RAM automáticamente cuando el uso supera un umbral configurable (**65% – 95%**, por defecto **85%**). Tras cada recorte espera a que la RAM baje 5 puntos del umbral y, si el recorte no sirve, alarga la espera de 60 segundos hasta 30 minutos. En Android solo existe en la versión 13 o anterior.
+- **Configuración y 8 Temas de Color:** *Esmeralda Cyber*, *Océano Ártico*, *Amatista Neón*, *Carmesí Gaming*, *Solar Dorado*, *Modo Claro Cristal*, *Gris Oscuro* y *Gris Claro*, idénticos en ambas plataformas. Los ajustes se guardan en `%LocalAppData%\SylverOptimizer\settings.json` (Windows) y `SharedPreferences` (Android).
+- **En Windows**, la app se abre una sola vez por sesión (una segunda ejecución trae al frente la ventana existente) y registra los errores inesperados en `%LocalAppData%\SylverOptimizer\errors.log`.
 
 ## 🛠️ Compilación desde el Código Fuente
+
+La versión del proyecto está en el archivo [`VERSION`](./VERSION); la usan las dos apps y el instalador.
 
 ### 🖥️ Versión de Escritorio (`windows/` — Windows / .NET 10)
 ```powershell
@@ -42,6 +44,9 @@ cd windows
 
 # Compilar en modo Release
 dotnet build SylverOptimizer.csproj --configuration Release
+
+# Ejecutar los tests unitarios
+dotnet test SylverOptimizer.Tests/SylverOptimizer.Tests.csproj --configuration Release
 
 # Ejecutar la aplicación
 dotnet run --configuration Release
@@ -52,21 +57,25 @@ dotnet run --configuration Release
 ### 📱 Versión Móvil Nativa (`android/` — Android / Kotlin + Jetpack Compose)
 ```powershell
 cd android
+.\gradlew.bat testDebugUnitTest # Tests unitarios
 .\gradlew.bat assembleDebug     # APK de prueba (firmado con la debug key local)
 .\gradlew.bat assembleRelease   # APK de release: requiere el keystore en variables de entorno; sin él sale sin firmar
 ```
-- El proyecto Android se encuentra en la carpeta [`android/`](./android) y puede abrirse directamente en **Android Studio** (JDK 17+, Android SDK 35).
+- El proyecto Android se encuentra en la carpeta [`android/`](./android) y puede abrirse directamente en **Android Studio** (JDK 17+, Android SDK 35). El Gradle wrapper descarga Gradle 8.10.2 si hace falta.
 
 ## 📂 Estructura del Proyecto
 
+- [`VERSION`](./VERSION) — Versión única del proyecto (el workflow de release comprueba que coincida con el tag).
 - `windows/` — Aplicación nativa de escritorio para Windows 10/11 (**C# / WPF / .NET 10**):
   - `windows/Assets/app.ico` — Icono de la aplicación y del instalador de Windows.
-  - `windows/Installer/SylverOptimizer.iss` — Script de configuración del instalador para Inno Setup 6 (distribuido en [GitHub Releases](https://github.com/santiagodelamora/SylverOptimizer_Crossplatform_Application/releases)).
-  - `windows/Services/` — Servicios nativos de Windows (`NativeMethods.cs`, `SystemMonitorService.cs`, `OptimizerService.cs`, `AppSettingsService.cs`).
+  - `windows/Installer/SylverOptimizer.iss` — Script del instalador para Inno Setup 6 (distribuido en [GitHub Releases](https://github.com/santiagodelamora/SylverOptimizer_Crossplatform_Application/releases)).
+  - `windows/Services/` — Servicios de Windows (`NativeMethods.cs`, `SystemMonitorService.cs`, `OptimizerService.cs`, `AppSettingsService.cs`, `AutoOptimizePolicy.cs`, `ErrorLog.cs`, `SingleInstanceGuard.cs`).
   - `windows/MainWindow.xaml` / `windows/MainWindow.xaml.cs` — Interfaz gráfica WPF para Windows 10/11.
+  - `windows/SylverOptimizer.Tests/` — Tests unitarios (xUnit).
 - `android/` — Aplicación nativa para Android escrita en **Kotlin + Jetpack Compose**:
-  - `android/app/src/main/java/com/sylveroptimizer/android/services/` — Servicios equivalentes para Android (`SystemMonitorService.kt`, `OptimizerService.kt`, `AppSettingsService.kt`).
-  - `android/app/src/main/java/com/sylveroptimizer/android/ui/` — Interfaz móvil adaptable en Jetpack Compose con medidores circulares, gráficas de 60s y los 8 temas de color (`SylverOptimizerScreen.kt`, `TelemetryWidgets.kt`).
+  - `android/app/src/main/java/com/sylveroptimizer/android/services/` — Servicios de Android (`SystemMonitorService.kt`, `OptimizerService.kt`, `AppSettingsService.kt`, `AutoOptimizePolicy.kt`, `ProcMemInfo.kt`).
+  - `android/app/src/main/java/com/sylveroptimizer/android/ui/` — Interfaz en Jetpack Compose con medidores circulares, gráficas de 60s y los 8 temas de color (`SylverOptimizerScreen.kt`, `TelemetryWidgets.kt`).
+  - `android/app/src/test/` — Tests unitarios (JUnit).
 - [`LICENSE`](./LICENSE) — Licencia de software libre **GNU General Public License v3.0 (GPLv3)**.
 
 ## 📄 Licencia
