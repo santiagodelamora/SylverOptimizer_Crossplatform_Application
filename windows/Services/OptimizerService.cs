@@ -76,6 +76,8 @@ public sealed class OptimizerService
             var startInfo = new ProcessStartInfo
             {
                 FileName = exePath,
+                // La instancia nueva espera a que esta libere el mutex de instancia única en vez de salir
+                Arguments = SingleInstanceGuard.ElevatedRelaunchArgument,
                 UseShellExecute = true,
                 Verb = "runas"
             };

@@ -11,6 +11,8 @@ namespace SylverOptimizer;
 /// </summary>
 public partial class App : Application
 {
+    private readonly SingleInstanceGuard _singleInstance = new();
+
     protected override void OnStartup(StartupEventArgs e)
     {
         // Sin estos manejadores, una excepción en un handler async void cerraba la app sin aviso
@@ -19,6 +21,56 @@ public partial class App : Application
         AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
 
         base.OnStartup(e);
+
+        bool isElevatedRelaunch = Array.IndexOf(e.Args, SingleInstanceGuard.ElevatedRelaunchArgument) >= 0;
+        if (!_singleInstance.TryAcquire(isElevatedRelaunch))
+        {
+            if (!SingleInstanceGuard.SignalExistingInstance())
+            {
+                MessageBox.Show(
+                    "SylverOptimizer ya está abierto como Administrador. Usa la ventana que ya está abierta.",
+                    "SylverOptimizer",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+            }
+
+            Shutdown(0);
+            return;
+        }
+
+        _singleInstance.ListenForActivation(() => Dispatcher.BeginInvoke(ActivateMainWindow));
+
+        // La ventana se crea aquí (no con StartupUri) para no abrirla cuando ya hay otra instancia
+        var window = new MainWindow();
+        MainWindow = window;
+        window.Show();
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        _singleInstance.Dispose();
+        base.OnExit(e);
+    }
+
+    /// <summary>Trae al frente la ventana cuando otra instancia lo pide.</summary>
+    private void ActivateMainWindow()
+    {
+        if (MainWindow is not { } window)
+        {
+            return;
+        }
+
+        if (window.WindowState == WindowState.Minimized)
+        {
+            window.WindowState = WindowState.Normal;
+        }
+
+        window.Show();
+        window.Activate();
+
+        // Windows no siempre deja pasar Activate desde otro proceso: alternar Topmost la trae al frente
+        window.Topmost = true;
+        window.Topmost = false;
     }
 
     /// <summary>
