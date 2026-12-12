@@ -187,46 +187,17 @@ class SystemMonitorService(private val context: Context) {
         return temperature
     }
 
-    private data class ProcMemData(
-        val cachedPlusBuffersBytes: Long,
-        val swapTotalBytes: Long,
-        val swapFreeBytes: Long
-    )
-
     private fun readProcMemInfo(): ProcMemData {
-        var cachedKb = 0L
-        var buffersKb = 0L
-        var swapTotalKb = 0L
-        var swapFreeKb = 0L
-
-        try {
+        return try {
             val file = File("/proc/meminfo")
             if (file.canRead()) {
-                file.forEachLine { line ->
-                    when {
-                        line.startsWith("Cached:") -> cachedKb = extractKbValue(line)
-                        line.startsWith("Buffers:") -> buffersKb = extractKbValue(line)
-                        line.startsWith("SwapTotal:") -> swapTotalKb = extractKbValue(line)
-                        line.startsWith("SwapFree:") -> swapFreeKb = extractKbValue(line)
-                    }
-                }
+                file.useLines { lines -> parseProcMemInfo(lines) }
+            } else {
+                parseProcMemInfo(emptySequence())
             }
         } catch (_: Exception) {
+            parseProcMemInfo(emptySequence())
         }
-
-        return ProcMemData(
-            cachedPlusBuffersBytes = (cachedKb + buffersKb) * 1024L,
-            swapTotalBytes = swapTotalKb * 1024L,
-            swapFreeBytes = swapFreeKb * 1024L
-        )
-    }
-
-    private fun extractKbValue(line: String): Long {
-        return line.substringAfter(':')
-            .trim()
-            .split(Regex("\\s+"))
-            .firstOrNull()
-            ?.toLongOrNull() ?: 0L
     }
 
     private fun readCpuModelName(): String {

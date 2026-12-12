@@ -111,18 +111,41 @@ public sealed class AppSettingsService
     public IReadOnlyList<ColorThemeDefinition> Themes => _themes;
 
     public AppSettingsService()
+        : this(PrepareDefaultSettingsFile())
+    {
+    }
+
+    /// <summary>
+    /// Usa el archivo de ajustes indicado. Lo usan los tests para no tocar el settings.json real.
+    /// </summary>
+    internal AppSettingsService(string settingsFilePath)
+    {
+        _settingsFilePath = settingsFilePath;
+        _themes = BuildThemes();
+        Current = LoadSettings(out bool migrated);
+        if (migrated)
+        {
+            SaveSettings();
+        }
+    }
+
+    /// <summary>
+    /// Ruta de %LocalAppData%\SylverOptimizer\settings.json; si no existe, copia antes la configuración
+    /// de la versión anterior (WinOptimizerPro).
+    /// </summary>
+    private static string PrepareDefaultSettingsFile()
     {
         string appData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         string folder = Path.Combine(appData, "SylverOptimizer");
-        _settingsFilePath = Path.Combine(folder, "settings.json");
+        string settingsFilePath = Path.Combine(folder, "settings.json");
 
         string legacyFilePath = Path.Combine(appData, "WinOptimizerPro", "settings.json");
-        if (!File.Exists(_settingsFilePath) && File.Exists(legacyFilePath))
+        if (!File.Exists(settingsFilePath) && File.Exists(legacyFilePath))
         {
             try
             {
                 Directory.CreateDirectory(folder);
-                File.Copy(legacyFilePath, _settingsFilePath, overwrite: false);
+                File.Copy(legacyFilePath, settingsFilePath, overwrite: false);
             }
             catch
             {
@@ -130,12 +153,7 @@ public sealed class AppSettingsService
             }
         }
 
-        _themes = BuildThemes();
-        Current = LoadSettings(out bool migrated);
-        if (migrated)
-        {
-            SaveSettings();
-        }
+        return settingsFilePath;
     }
 
     public ColorThemeDefinition GetThemeById(string? id)

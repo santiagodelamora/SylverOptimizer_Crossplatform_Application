@@ -32,6 +32,10 @@ jobs:
         working-directory: windows
         run: dotnet build SylverOptimizer.csproj --configuration Release --no-restore
 
+      - name: Run Unit Tests / Ejecutar tests unitarios
+        working-directory: windows
+        run: dotnet test SylverOptimizer.Tests/SylverOptimizer.Tests.csproj --configuration Release
+
   build-android:
     name: Build Android App (Kotlin / Jetpack Compose)
     runs-on: ubuntu-latest
@@ -60,6 +64,10 @@ jobs:
             echo "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/release-keystore.jks"
             echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release-keystore.jks" >> "$GITHUB_ENV"
           fi
+
+      - name: Run Unit Tests / Ejecutar tests unitarios
+        working-directory: android
+        run: ./gradlew testDebugUnitTest
 
       - name: Build APKs / Compilar APKs
         working-directory: android

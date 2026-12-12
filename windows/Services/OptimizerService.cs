@@ -378,9 +378,9 @@ public sealed class OptimizerService
     /// Antigüedad mínima para limpiar un archivo. Un temporal reciente puede seguir haciendo falta
     /// aunque esté cerrado (instaladores pendientes de reinicio, apps que lo vuelven a abrir).
     /// </summary>
-    private static readonly TimeSpan MinCleanupAge = TimeSpan.FromDays(7);
+    internal static readonly TimeSpan MinCleanupAge = TimeSpan.FromDays(7);
 
-    private enum DeleteOutcome
+    internal enum DeleteOutcome
     {
         /// <summary>La entrada quedó marcada para borrado.</summary>
         Deleted,
@@ -396,7 +396,7 @@ public sealed class OptimizerService
     }
 
     /// <summary>Contadores de una pasada de limpieza.</summary>
-    private sealed class CleanupTally
+    internal sealed class CleanupTally
     {
         public int Deleted;
         public int InUseSkipped;
@@ -427,7 +427,7 @@ public sealed class OptimizerService
     /// porque al extraer un comprimido se conserva la fecha de modificación original, pero la de
     /// creación es la de la extracción.
     /// </summary>
-    private static bool IsFileOldEnough(DateTime creationUtc, DateTime lastWriteUtc, DateTime cutoffUtc)
+    internal static bool IsFileOldEnough(DateTime creationUtc, DateTime lastWriteUtc, DateTime cutoffUtc)
     {
         return creationUtc < cutoffUtc && lastWriteUtc < cutoffUtc;
     }
@@ -468,7 +468,7 @@ public sealed class OptimizerService
     /// Devuelve la ruta real de una carpeta raíz de limpieza. La raíz sí se resuelve aunque sea un
     /// enlace (por ejemplo, %TEMP% redirigido a otra unidad por el usuario).
     /// </summary>
-    private static string? ResolveRootFinalPath(string rootPath)
+    internal static string? ResolveRootFinalPath(string rootPath)
     {
         using SafeFileHandle handle = NativeMethods.CreateFileW(
             rootPath,
@@ -494,7 +494,7 @@ public sealed class OptimizerService
     /// entre la enumeración y el borrado, la ruta real queda fuera de la raíz y no se borra nada.
     /// Solo se borran entradas anteriores a <paramref name="cutoffUtc"/>.
     /// </summary>
-    private static DeleteOutcome TryDeleteWithinRoot(
+    internal static DeleteOutcome TryDeleteWithinRoot(
         string path,
         string rootFinalPath,
         DateTime cutoffUtc,
@@ -732,7 +732,7 @@ public sealed class OptimizerService
         });
     }
 
-    private static void CleanDirectorySafe(
+    internal static void CleanDirectorySafe(
         string path,
         string rootFinalPath,
         DateTime cutoffUtc,

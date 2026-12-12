@@ -21,4 +21,11 @@
     <Resource Include="Assets\app.ico" />
   </ItemGroup>
 
+  <!-- El proyecto de tests vive dentro de windows/: se excluye de la app y puede ver los miembros internal -->
+  <ItemGroup>
+    <Compile Remove="SylverOptimizer.Tests\**" />
+    <None Remove="SylverOptimizer.Tests\**" />
+    <InternalsVisibleTo Include="SylverOptimizer.Tests" />
+  </ItemGroup>
+
 </Project>
