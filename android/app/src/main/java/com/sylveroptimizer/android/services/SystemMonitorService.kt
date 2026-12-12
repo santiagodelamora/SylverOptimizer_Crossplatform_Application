@@ -11,9 +11,11 @@ import android.content.pm.PackageManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Process
+import android.os.SystemClock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
 
 /**
@@ -59,6 +61,17 @@ class SystemMonitorService(private val context: Context) {
 
     /** false si el dispositivo no deja leer las frecuencias de CPU en sysfs (la métrica se muestra N/D). */
     val cpuFrequencyReadable: Boolean = readCpuFrequencyPercent() != null
+
+    /** Etiqueta y si se puede abrir, por paquete: cargarlas es lo más costoso de la lista de apps. */
+    private data class AppMeta(val label: String, val launchable: Boolean)
+
+    private val appMetaCache = ConcurrentHashMap<String, AppMeta>()
+
+    @Volatile
+    private var cachedBatteryTempCelsius: Double? = null
+
+    @Volatile
+    private var lastBatteryReadMs: Long = 0L
 
     suspend fun getMetricsSnapshotAsync(): SystemMetricsSnapshot = withContext(Dispatchers.IO) {
         getMetricsSnapshot()
@@ -151,15 +164,27 @@ class SystemMonitorService(private val context: Context) {
         return if (readableCores > 0) ratioSum / readableCores * 100.0 else null
     }
 
-    /** Temperatura de la batería en °C, o null si el sistema no la informa. */
+    /**
+     * Temperatura de la batería en °C, o null si el sistema no la informa. Cambia despacio, así que se
+     * consulta al sistema como mucho cada [BATTERY_REFRESH_INTERVAL_MS] en vez de en cada lectura.
+     */
     private fun readBatteryTemperatureCelsius(): Double? {
-        return try {
+        val now = SystemClock.elapsedRealtime()
+        if (lastBatteryReadMs != 0L && now - lastBatteryReadMs < BATTERY_REFRESH_INTERVAL_MS) {
+            return cachedBatteryTempCelsius
+        }
+
+        val temperature = try {
             val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
             val rawTemp = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
             if (rawTemp == null || rawTemp == Int.MIN_VALUE) null else rawTemp / 10.0
         } catch (_: Exception) {
             null
         }
+
+        cachedBatteryTempCelsius = temperature
+        lastBatteryReadMs = now
+        return temperature
     }
 
     private data class ProcMemData(
@@ -267,20 +292,26 @@ class SystemMonitorService(private val context: Context) {
                 .sortedByDescending { it.value }
                 .asSequence()
                 .mapNotNull { (pkg, lastUsed) ->
+                    // El estado de detención cambia: se consulta siempre. Etiqueta e ícono van en caché.
                     val app = getApplicationInfoOrNull(pm, pkg) ?: return@mapNotNull null
-                    val isStopped = (app.flags and ApplicationInfo.FLAG_STOPPED) != 0
-
-                    // Solo apps con ícono para abrir: deja fuera servicios y la interfaz del sistema
-                    if (isStopped || pm.getLaunchIntentForPackage(pkg) == null) {
+                    if ((app.flags and ApplicationInfo.FLAG_STOPPED) != 0) {
                         return@mapNotNull null
                     }
 
-                    val label = try {
-                        pm.getApplicationLabel(app).toString()
-                    } catch (_: Exception) {
-                        pkg.substringAfterLast('.')
+                    val meta = appMetaCache.getOrPut(pkg) {
+                        val label = try {
+                            pm.getApplicationLabel(app).toString()
+                        } catch (_: Exception) {
+                            pkg.substringAfterLast('.')
+                        }
+                        AppMeta(label = label, launchable = pm.getLaunchIntentForPackage(pkg) != null)
                     }
-                    RecentAppItem(packageName = pkg, appName = label, lastUsedMs = lastUsed)
+
+                    // Solo apps con ícono para abrir: deja fuera servicios y la interfaz del sistema
+                    if (!meta.launchable) {
+                        return@mapNotNull null
+                    }
+                    RecentAppItem(packageName = pkg, appName = meta.label, lastUsedMs = lastUsed)
                 }
                 .take(limit)
                 .toList()
@@ -305,6 +336,8 @@ class SystemMonitorService(private val context: Context) {
     companion object {
         /** Ventana de la lista de apps usadas recientemente. */
         const val RECENT_WINDOW_HOURS = 12L
+
+        private const val BATTERY_REFRESH_INTERVAL_MS = 15_000L
     }
 }
 

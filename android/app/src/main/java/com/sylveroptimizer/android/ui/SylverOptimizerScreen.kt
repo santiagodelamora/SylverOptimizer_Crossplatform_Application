@@ -44,8 +44,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableDoubleStateOf
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,6 +64,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.repeatOnLifecycle
 import com.sylveroptimizer.android.services.AppSettingsService
+import com.sylveroptimizer.android.services.AutoOptimizePolicy
 import com.sylveroptimizer.android.services.ColorThemeDefinition
 import com.sylveroptimizer.android.services.OptimizerService
 import com.sylveroptimizer.android.services.RecentAppItem
@@ -82,6 +81,9 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 private const val HISTORY_MAX_POINTS = 60
+
+/** Cada cuánto se refresca la lista de apps desde el ciclo de telemetría. */
+private const val APP_LIST_REFRESH_INTERVAL_MS = 30_000L
 
 /** Tiempo desde el último uso de una app: "ahora", "hace 5 min" o "hace 3 h". */
 private fun formatLastUsed(lastUsedMs: Long): String {
@@ -138,8 +140,7 @@ fun SylverOptimizerScreen(
     }
     var isBusyOptimizing by remember { mutableStateOf(false) }
     var hasUsageAccess by remember { mutableStateOf(monitorService.hasUsageStatsPermission()) }
-    var tickCount by remember { mutableIntStateOf(0) }
-    var lastAutoOptimizeMs by remember { mutableLongStateOf(0L) }
+    val autoOptimizePolicy = remember { AutoOptimizePolicy() }
 
     fun addLog(message: String) {
         val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
@@ -239,9 +240,19 @@ fun SylverOptimizerScreen(
         diskCacheSizeText = String.format(Locale.US, "%.2f MB", initialScan.totalSizeMb)
     }
 
+    // Al activar Auto-RAM se parte de cero (sin esperas acumuladas)
+    LaunchedEffect(currentSettings.autoOptimizeEnabled) {
+        if (currentSettings.autoOptimizeEnabled) {
+            autoOptimizePolicy.reset()
+        }
+    }
+
     // Bucle de telemetría en tiempo real (en Dispatchers.IO y pausado automáticamente en segundo plano)
     LaunchedEffect(lifecycle, currentSettings.telemetryIntervalMs) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            // La lista ya se carga al iniciar y en ON_RESUME: aquí solo se refresca cada tanto
+            var lastListRefreshMs = System.currentTimeMillis()
+
             while (isActive) {
                 val snap = monitorService.getMetricsSnapshotAsync()
                 snapshot = snap
@@ -254,29 +265,49 @@ fun SylverOptimizerScreen(
                     cpuHistory.add(frequency)
                 }
 
-                tickCount++
-                if (tickCount % 4 == 0 && !isBusyOptimizing) {
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastListRefreshMs >= APP_LIST_REFRESH_INTERVAL_MS && !isBusyOptimizing) {
+                    lastListRefreshMs = nowMs
                     refreshProcessesList()
                 }
 
-                // Auto-optimización inteligente con enfriamiento de 60s
-                val nowMs = System.currentTimeMillis()
+                // Auto-optimización; la política evita pedir cierres en bucle (histéresis y espera creciente)
+                val threshold = currentSettings.autoOptimizeThresholdPercent
                 if (canCloseOtherApps &&
                     currentSettings.autoOptimizeEnabled &&
                     !isBusyOptimizing &&
-                    snap.ramUsagePercent >= currentSettings.autoOptimizeThresholdPercent &&
-                    (nowMs - lastAutoOptimizeMs) >= 60_000L
+                    autoOptimizePolicy.shouldTrim(snap.ramUsagePercent, threshold, nowMs)
                 ) {
-                    lastAutoOptimizeMs = nowMs
                     addLog(
                         String.format(
                             Locale.US,
                             "[Auto-Optimización] Uso de RAM alto (%.1f%% >= %d%%). Liberando procesos en 2º plano...",
                             snap.ramUsagePercent,
-                            currentSettings.autoOptimizeThresholdPercent
+                            threshold
                         )
                     )
                     executeReleaseRam()
+
+                    // executeReleaseRam deja en snapshot la lectura tomada después de la solicitud
+                    val ramAfter = snapshot.ramUsagePercent
+                    val waitIncreased = autoOptimizePolicy.recordTrim(ramAfter, threshold, nowMs)
+                    val rearmBelow = threshold - AutoOptimizePolicy.REARM_MARGIN_PERCENT
+                    if (ramAfter >= rearmBelow) {
+                        addLog(
+                            String.format(
+                                Locale.US,
+                                "[Auto-Optimización] La RAM sigue en %.1f%%: no se volverá a pedir el cierre hasta que baje del %.0f%%.",
+                                ramAfter,
+                                rearmBelow
+                            )
+                        )
+                    }
+                    if (waitIncreased) {
+                        addLog(
+                            "[Auto-Optimización] La solicitud no bajó la RAM de forma duradera: la espera mínima sube a " +
+                                "${autoOptimizePolicy.cooldownMs / 60_000L} min."
+                        )
+                    }
                 }
 
                 delay(currentSettings.telemetryIntervalMs.toLong())
@@ -1654,8 +1685,10 @@ private fun SettingsContent(
                     }
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Pide el cierre de procesos en segundo plano (con enfriamiento de 60s). Cerrar apps las obliga " +
-                            "a arrancar desde cero, lo que suele gastar más CPU y batería.",
+                        text = "Pide el cierre de procesos en segundo plano cuando la RAM supera el umbral. Tras cada " +
+                            "solicitud espera a que la RAM baje 5 puntos del umbral y, si no sirve, alarga la espera " +
+                            "(de 60 s hasta 30 min). Cerrar apps las obliga a arrancar desde cero, lo que suele gastar " +
+                            "más CPU y batería.",
                         color = activeTheme.textSecondary,
                         fontSize = 11.5.sp
                     )
